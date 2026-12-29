@@ -1,0 +1,181 @@
+// The race itself. No rendering in here: every visual style draws this same state.
+import { CatmullRomCurve3, Vector3 } from 'three';
+import { MAPS } from './maps.js';
+
+export const HW = 8, LAPS = 3, STEP = 4, CARS = 6, NODES = 4;
+const SCALE = 1.35;
+let hills = 1;
+
+export const height = (x, z) => hills * (8 * Math.sin(x / 200) * Math.cos(z / 240) + 4 * Math.sin((x + z) / 150));
+export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+export const mod = (a, n) => ((a % n) + n) % n;
+export const wrapPi = a => mod(a + Math.PI, 2 * Math.PI) - Math.PI;
+export function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
+
+function buildTrack(points) {
+  const c = new CatmullRomCurve3(points.map(([x, z]) => new Vector3(x * SCALE, 0, z * SCALE)), true);
+  c.arcLengthDivisions = 4000;
+  const n = Math.round(c.getLength() / STEP), pts = c.getSpacedPoints(n).slice(0, n);
+  const len = n * STEP;
+  const th = pts.map((p, i) => { const a = pts[mod(i - 1, n)], b = pts[(i + 1) % n]; return Math.atan2(b.x - a.x, b.z - a.z); });
+  // Curvature, positive = left-hand bend, averaged over 10 samples so steering never twitches.
+  const k = th.map((_, i) => wrapPi(th[(i + 5) % n] - th[mod(i - 5, n)]) / (10 * STEP));
+  const at = s => {
+    const f = mod(s, len) / STEP, i = Math.floor(f) % n, j = (i + 1) % n, t = f - Math.floor(f);
+    const x = pts[i].x + (pts[j].x - pts[i].x) * t, z = pts[i].z + (pts[j].z - pts[i].z) * t;
+    return { x, z, th: th[i] + wrapPi(th[j] - th[i]) * t, k: k[i] + (k[j] - k[i]) * t };
+  };
+  // World position of a point `off` metres right of the centre line.
+  const place = (s, off = 0) => {
+    const p = at(s), x = p.x - Math.cos(p.th) * off, z = p.z + Math.sin(p.th) * off;
+    return { x, y: height(x, z), z, th: p.th, k: p.k };
+  };
+  const distance = (x, z) => { let d = 1e9; for (const p of pts) d = Math.min(d, Math.hypot(p.x - x, p.z - z)); return d; };
+  const xs = pts.map(p => p.x), zs = pts.map(p => p.z);
+  const bounds = { x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs), z1: Math.max(...zs) };
+  return { n, len, pts, at, place, distance, bounds };
+}
+
+// Scenery shared by all styles, so the city stays recognisable across a shift.
+function buildLayout(map, seed) {
+  const r = rng(seed), out = { buildings: [], trees: [], lamps: [] };
+  const park = s => { const f = mod(s, track.len) / track.len; return map.parks.some(([a, b]) => f > a && f < b); };
+  for (const side of [-1, 1]) for (const row of [0, 1]) {
+    for (let s = 10; s < track.len - 10;) {
+      const w = 16 + r() * 16, d = 14 + r() * 10, c = s + w / 2;
+      const off = side * (HW + 9 + d / 2 + row * 32), p = track.place(c, off);
+      const h = row ? 40 + r() * 85 : 12 + r() ** 2 * 50, v = r();
+      if (!park(c) && track.distance(p.x, p.z) > HW + 4 + Math.hypot(w, d) / 2 - 4)
+        out.buildings.push({ s: c, off, x: p.x, y: p.y, z: p.z, th: p.th, w, d, h, v });
+      s += w + (2 + r() * (row ? 25 : 7)) / map.city;
+    }
+  }
+  for (let s = 0; s < track.len; s += 9) for (const side of [-1, 1]) {
+    if (!park(s) && r() > map.trees) continue;
+    const off = side * (HW + 4 + r() * (park(s) ? 38 : 1)), p = track.place(s, off);
+    if (track.distance(p.x, p.z) > HW + 3) out.trees.push({ s, off, x: p.x, y: p.y, z: p.z, size: 0.7 + r() * 0.7, v: r() });
+  }
+  for (let s = 20, side = 1; s < track.len - 20; s += 36, side = -side) {
+    const off = side * (HW + 1.8), p = track.place(s, off);
+    out.lamps.push({ s, off, side, x: p.x, y: p.y, z: p.z, th: p.th });
+  }
+  return out;
+}
+
+// The circuit being raced. Importers see the new values as soon as setMap runs.
+export let track, layout, map;
+export function setMap(i) { map = MAPS[i]; hills = map.hills; track = buildTrack(map.points); layout = buildLayout(map, 77 + i); }
+setMap(0);
+
+const STOCK = { top: 1, accel: 1, turn: 1, nitro: 1 };
+// order: the starting style plus one per node. spec: the player's car.
+export function newRace(order, spec = STOCK) {
+  const cars = Array.from({ length: CARS }, (_, i) => ({
+    id: i, d: -8 - (i ? i - 1 : CARS - 1) * 9, x: i % 2 ? 3.2 : -3.2, v: 0,
+    psi: 0, phi: 0, steer: 0, nitro: 0.5, boosting: false, drifting: false, braking: false,
+    lane: i % 2 ? 3.2 : -3.2, skill: 0.91 + i * 0.014, finish: 0,
+  }));
+  // Four nodes per race, one somewhere in each quarter, so they never bunch up or land on the start line.
+  const total = LAPS * track.len, nodes = Array.from({ length: NODES }, (_, i) => total * (0.06 + 0.225 * (i + Math.random() * 0.7)));
+  return { cars, player: cars[0], time: 0, count: 3.5, order, spec, nodes, shifts: 0, nextNode: 0, done: false };
+}
+export const modeOf = r => r.order[r.shifts];
+export const nextModeOf = r => r.order[r.shifts + 1];
+// Metres to the next node, or Infinity after the last one.
+export const nodeGap = r => (r.done || r.nextNode >= NODES ? Infinity : r.nodes[r.nextNode] - r.player.d);
+// Race distance of the next node once it is close enough to draw. A node on a later lap must stay hidden.
+export const gateAt = r => (nodeGap(r) < 800 ? r.nodes[r.nextNode] : null);
+export const standings = r => [...r.cars].sort((a, b) => (a.finish || 1e9) - (b.finish || 1e9) || b.d - a.d);
+
+const VMAX = 84, LAT = 40;
+
+function stepPlayer(c, input, dt, hd, hit, spec) {
+  const { k } = track.at(c.d);
+  c.steer += (input.steer - c.steer) * Math.min(1, dt * 9);
+  c.boosting = input.nitro && c.nitro > 0 && input.gas > 0;
+  c.nitro = clamp(c.nitro + (c.boosting ? -0.28 / spec.nitro : 0.035) * dt, 0, 1);
+  c.braking = input.brake > 0;
+  c.drifting = input.drift && c.v > 18 && Math.abs(c.psi - c.phi) + Math.abs(c.steer) > 0.25;
+  if (c.drifting) c.nitro = Math.min(1, c.nitro + 0.09 * dt);
+
+  const top = VMAX * spec.top * (c.boosting ? 1.2 : 1);
+  let a = input.gas * spec.accel * (c.boosting ? 34 : 21) * (1 - c.v / top) - (1 - input.gas) * 5;
+  if (c.v > top) a = -8;
+  if (input.brake) a = -34 * input.brake;
+  if (c.drifting) a -= 7;
+  c.v = Math.max(0, c.v + a * dt);
+
+  const ds = c.v * Math.cos(c.phi) / (1 + c.x * k) * dt;
+  const yaw = c.steer * Math.min(1.5, c.v / 9, LAT * spec.turn / Math.max(c.v, 1)) * (c.drifting ? 1.7 : 1);
+  const bend = k * ds * (1 - hd.assist);        // how much of the corner the player must steer himself
+  c.psi += yaw * dt + bend;
+  c.phi += bend + (c.psi - c.phi) * Math.min(1, dt * (c.drifting ? 1.8 : hd.grip));
+  const settle = Math.exp(-dt * (1 + hd.assist * 5) * (1 - Math.min(1, Math.abs(c.steer) * 0.8)));
+  c.psi *= settle; c.phi *= settle;
+  c.psi = clamp(c.psi, -1.1, 1.1); c.phi = clamp(c.phi, -0.8, 0.8);
+  c.d += ds;
+  c.x += (c.v * Math.sin(c.phi) + k * c.v * c.v * 0.12 * hd.assist) * dt;  // assisted styles drift wide like OutRun
+
+  const lim = HW - 1.1;
+  if (Math.abs(c.x) > lim) {
+    const side = Math.sign(c.x), into = Math.max(0, side * Math.sin(c.phi));
+    c.x = side * lim;
+    if (into > 0.06) hit(into * c.v);
+    c.v *= Math.max(0.35, 1 - into * 0.9) * Math.exp(-dt * 0.5);
+    if (side * c.phi > 0) c.phi = -side * 0.03;
+    if (side * c.psi > 0) c.psi *= 0.3;
+  }
+}
+
+function stepRival(c, race, dt) {
+  const ahead = Math.max(...[10, 35, 65].map(m => Math.abs(track.at(c.d + m).k)));
+  const gap = c.d - race.player.d;
+  const band = clamp(1 - gap / 1200, 0.86, 1.1);  // rubber band keeps the pack around the player
+  const want = Math.min(VMAX * c.skill, Math.sqrt(LAT * 0.94 / Math.max(ahead, 1e-4))) * band;
+  c.v += clamp(want - c.v, -30 * dt, 17 * (1.15 - c.v / VMAX) * dt);
+  for (const o of race.cars) {
+    const g = o.d - c.d;
+    if (o !== c && g > 0 && g < 22 && Math.abs(o.x - c.x) < 2.6 && o.v < c.v + 2) c.lane = o.x > 0 ? o.x - 4 : o.x + 4;
+  }
+  if (Math.random() < dt * 0.12) c.lane = (Math.random() * 2 - 1) * (HW - 2.5);
+  c.lane = clamp(c.lane, -HW + 2, HW - 2);
+  const vx = clamp((c.lane - c.x) * 0.9, -5, 5);
+  c.x += vx * dt * Math.min(1, c.v / 15);
+  c.psi = c.phi = Math.atan2(vx, Math.max(c.v, 12));
+  c.d += c.v / (1 + c.x * track.at(c.d).k) * dt;
+}
+
+// Advances the race and returns what happened: 'go' | 'node' | 'lap' | 'finish' | {hit}.
+export function stepRace(race, input, dt, hd) {
+  const ev = [];
+  if (race.count > 0) { race.count -= dt; if (race.count <= 0) ev.push('go'); else return ev; }
+  race.time += dt;
+  const p = race.player, lap0 = Math.floor(p.d / track.len), T = dt * hd.pace;
+  for (const c of race.cars) c === p ? stepPlayer(c, input, T, hd, power => ev.push({ hit: power }), race.spec) : stepRival(c, race, T);
+
+  for (let i = 0; i < race.cars.length; i++) for (let j = i + 1; j < race.cars.length; j++) {
+    const a = race.cars[i], b = race.cars[j], dd = b.d - a.d, dx = b.x - a.x;
+    if (Math.abs(dd) > 4.4 || Math.abs(dx) > 2) continue;
+    if (2 - Math.abs(dx) < (4.4 - Math.abs(dd)) * 0.8) {          // side swipe
+      const push = (2 - Math.abs(dx)) / 2 * (dx < 0 ? -1 : 1);
+      a.x = clamp(a.x - push, -HW + 1.1, HW - 1.1); b.x = clamp(b.x + push, -HW + 1.1, HW - 1.1);
+    } else {                                                       // nose to tail
+      const [f, r] = dd > 0 ? [b, a] : [a, b], over = (4.4 - Math.abs(dd)) / 2;
+      f.d += over; r.d -= over;
+      if (r.v > f.v) { if (a === p) ev.push({ hit: r.v - f.v }); const v = r.v; r.v = f.v * 0.94; f.v = f.v * 0.4 + v * 0.6; }
+    }
+  }
+
+  for (const c of race.cars) if (!c.finish && c.d >= LAPS * track.len) { c.finish = race.time; if (c === p) { race.done = true; ev.push('finish'); } }
+  if (nodeGap(race) <= 0) { race.nextNode++; race.shifts++; ev.push('node'); }
+  if (!race.done && Math.floor(p.d / track.len) > Math.max(lap0, 0)) ev.push('lap');
+  return ev;
+}
+
+// Drives the player's car on the menu, after the finish and in the test.
+export function autopilot(race) {
+  const c = race.player, k = Math.max(...[15, 45, 80].map(m => Math.abs(track.at(c.d + m).k)));
+  const vmax = Math.sqrt(LAT * 0.9 / Math.max(k, 1e-4)), here = track.at(c.d + c.v * 0.12).k;
+  const steer = clamp(-c.x * 0.05 - c.psi * 3 - here * c.v / Math.min(1.5, LAT / Math.max(c.v, 1)), -1, 1);
+  return { steer, gas: c.v < vmax ? 1 : 0, brake: c.v > vmax + 4 ? 1 : 0, nitro: k < 0.002 && c.nitro > 0.4, drift: false };
+}
