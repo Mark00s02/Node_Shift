@@ -49,3 +49,22 @@ for (const m of all) {
 for (const v of [3, 60]) { const r = newRace(all), oil = r.obstacles.find(o => o.kind === 'oil') ?? Object.assign(r.obstacles[1], { kind: 'oil' }); r.count = 0; Object.assign(r.player, { d: oil.s - 4, x: oil.x, v }); let slid = false; for (let i = 0; i < 60; i++) { stepRace(r, { steer: 0, gas: 0.2, brake: 0 }, 1 / 60, MODES.modern); slid ||= r.player.slick > 0; } assert(Number.isFinite(r.player.d + r.player.x) && slid === v > 12, 'oil at ' + v); }
 choose(-1, 8); assert.equal(PAINT.length, 6); assert.equal(new Set(PAINT).size, 6);
 console.log('ok');
+
+// Online: a host and a guest on separate machines, talking with a tenth of a second of delay, must end up with the same race.
+{
+  const { pack, unpack, validPlan } = await import('./net.js'), { knock } = await import('./sim.js'); setMap(1); const order = all.slice(0, NODES + 1);
+  // Grid: host 2, guest 4, the rest are rivals driven by the host.
+  const H = newRace(order, CARS[0], { places: [2, 4, 0, 1, 3, 5], humans: [true, true, false, false, false, false], host: true }), G = newRace(order, CARS[2], { places: [4, 2, 0, 1, 3, 5], humans: [true, true, false, false, false, false], host: false });
+  G.nodes = [...H.nodes]; G.obstacles = structuredClone(H.obstacles); const post = [], later = (at, f) => post.push([at, f]); let t = 0, n = 0, worst = 0, shiftsG = 0;
+  while ((!H.done || !G.done) && t < 600) {
+    stepRace(H, autopilot(H), 1 / 60, MODES[modeOf(H)]); if (stepRace(G, autopilot(G), 1 / 60, MODES[modeOf(G)]).includes('node')) shiftsG++;
+    for (const [i, g] of H.out.splice(0)) later(t + 0.1, () => G.obstacles[i].hit || knock(G.obstacles[i], G.cars.find(c => c.g === g))); for (const [i, g] of G.out.splice(0)) later(t + 0.1, () => H.obstacles[i].hit || knock(H.obstacles[i], H.cars.find(c => c.g === g)));
+    if (n++ % 3 === 0) { const shifts = H.shifts, cars = H.cars.map(c => [c.g, pack(c)]), me = pack(G.player); later(t + 0.1, () => { G.shiftTo = shifts; for (const [g, s] of cars) { const c = G.cars.find(c => c.g === g); if (c.remote) unpack(c, s); } unpack(H.cars.find(c => c.g === 4), me); }); }
+    while (post.length && post[0][0] <= t) post.shift()[1](); t += 1 / 60; if (t > 5) for (const c of H.cars) worst = Math.max(worst, Math.abs(c.d - G.cars.find(k => k.g === c.g).d));
+  }
+  for (const [, f] of post) f(); const table = r => standings(r).filter(c => c.finish).map(c => c.g);
+  assert(H.done && G.done, 'online race never finished'); assert.equal(H.shifts, NODES); assert.equal(shiftsG, NODES, 'guest missed a style change'); assert(worst < 45, 'cars drifted apart: ' + worst); assert.deepEqual(H.obstacles.map(o => o.hit), G.obstacles.map(o => o.hit), 'obstacles differ');
+  const short = Math.min(table(H).length, table(G).length); assert.deepEqual(table(H).slice(0, short), table(G).slice(0, short), 'different results');
+  const good = { map: 0, order, nodes: H.nodes, obstacles: H.obstacles.map(o => [o.kind, o.s, o.x, o.turn]), grid: [{ car: 0, color: 1 }], you: 0 }; assert(validPlan(good)); for (const bad of [null, { ...good, map: 9 }, { ...good, order: ['toString', ...order.slice(1)] }, { ...good, nodes: [1, 2, NaN, 4] }, { ...good, you: 3 }, { ...good, grid: [{ car: 99, color: 0 }] }]) assert(!validPlan(bad));
+  const c = { d: 5 }; unpack(c, [1, 2, 'x']); assert(!c.net); console.log('online ok, cars at most', worst.toFixed(1), 'm apart, finished', table(H).join());
+}

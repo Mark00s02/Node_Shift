@@ -90,7 +90,7 @@ export const resetObstacles = r => r.obstacles.forEach(o => Object.assign(o, o.h
 export const reachOf = (o, d) => mod(o.s - d + 60, track.len) - 60;
 
 // A hit obstacle flies ahead of the car and comes down behind the rail, so the wreckage never blocks the road.
-function knock(o, c) {
+export function knock(o, c) {
   const up = 4.5 + Math.random() * 3, air = up / 4.9, side = Math.sign(o.x - c.x) || 1;
   Object.assign(o, { hit: true, moving: true, vy: up, vs: c.v * (0.5 + Math.random() * 0.3), vx: (side * (HW + 2.2 + Math.random() * 3) - o.x) / air, spin: (Math.random() < 0.5 ? -1 : 1) * (4 + Math.random() * 7) });
 }
@@ -100,12 +100,13 @@ function fly(o, dt) {
   o.moving = false; o.tilt = Math.PI / 2 * Math.round(o.tilt / Math.PI * 2); o.roll = 0;
 }
 function stepObstacles(race, dt, hit) {
-  for (const o of race.obstacles) {
+  for (const [i, o] of race.obstacles.entries()) {
     if (o.moving) fly(o, dt); if (o.hit || o.kind === 'sign') continue; const K = KINDS[o.kind];
     for (const c of race.cars) {
+      if (c.remote) continue; // its own machine tells us
       if (Math.abs(reachOf(o, c.d)) > K.l + 2.1 || Math.abs(o.x - c.x) > K.r + 0.9) continue;
       if (o.kind === 'oil') { if (c.v < 12) continue; if (c.slick <= 0) { c.spin = Math.sign(c.psi + c.steer * 0.2) || 1; if (c === race.player) hit(3, 'oil'); } c.slick = 0.7; continue; }
-      knock(o, c); c.v *= K.keep; if (c === race.player) hit(K.thump, o.kind); break;
+      knock(o, c); c.v *= K.keep; if (race.online) race.out.push([i, c.g]); if (c === race.player) hit(K.thump, o.kind); break;
     }
   }
 }
@@ -119,15 +120,16 @@ export function freeLine(race, c, want) {
 
 const STOCK = { top: 1, accel: 1, turn: 1, nitro: 1 };
 // order: the starting style plus one per node. spec: the player's car.
-export function newRace(order, spec = STOCK) {
-  const cars = Array.from({ length: CARS }, (_, i) => ({
-    id: i, d: -8 - (i ? i - 1 : CARS - 1) * 9, x: i % 2 ? 3.2 : -3.2, v: 0,
+// online: { places, humans, host } with the grid place of every car, yours first, and which of the cars people drive.
+export function newRace(order, spec = STOCK, online = null) {
+  const spot = i => online ? online.places[i] : i ? i - 1 : CARS - 1, cars = Array.from({ length: online ? online.places.length : CARS }, (_, i) => ({
+    id: i, g: spot(i), remote: !!online && i > 0 && (!online.host || online.humans[i]), net: null, d: -8 - spot(i) * 9, x: spot(i) % 2 ? 3.2 : -3.2, v: 0,
     psi: 0, phi: 0, steer: 0, nitro: 0.5, boosting: false, drifting: false, braking: false,
-    slick: 0, spin: 1, lane: i % 2 ? 3.2 : -3.2, skill: 0.91 + i * 0.014, finish: 0,
+    slick: 0, spin: 1, lane: spot(i) % 2 ? 3.2 : -3.2, skill: 0.91 + i * 0.014, finish: 0,
   }));
   // Four nodes per race, one somewhere in each quarter, so they never bunch up or land on the start line.
   const total = LAPS * track.len, nodes = Array.from({ length: NODES }, (_, i) => total * (0.06 + 0.225 * (i + Math.random() * 0.7)));
-  return { cars, obstacles: placeObstacles(nodes), player: cars[0], time: 0, count: 3.5, order, spec, nodes, shifts: 0, nextNode: 0, done: false };
+  return { cars, obstacles: placeObstacles(nodes), player: cars[0], time: 0, count: 3.5, order, spec, nodes, shifts: 0, nextNode: 0, done: false, online: !!online, host: !!online?.host, humans: online?.humans, out: [], told: 0, shiftTo: 0 };
 }
 export const modeOf = r => r.order[r.shifts];
 export const nextModeOf = r => r.order[r.shifts + 1];
@@ -180,7 +182,7 @@ function stepPlayer(c, input, dt, hd, hit, spec) {
 
 function stepRival(c, race, dt) {
   const ahead = Math.max(...[10, 35, 65].map(m => Math.abs(track.at(c.d + m).k)));
-  const gap = c.d - race.player.d;
+  const gap = c.d - (race.online ? Math.max(...race.cars.filter((_, i) => race.humans[i]).map(h => h.d)) : race.player.d);
   const band = clamp(1 - gap / 1200, 0.86, 1.1);  // rubber band keeps the pack around the player
   const want = Math.min(VMAX * c.skill, Math.sqrt(LAT * 0.94 / Math.max(ahead, 1e-4))) * band;
   c.v += clamp(want - c.v, -30 * dt, 17 * (1.15 - c.v / VMAX) * dt);
@@ -196,13 +198,19 @@ function stepRival(c, race, dt) {
   c.d += c.v / (1 + c.x * track.at(c.d).k) * dt;
 }
 
+// Another player's car: carries on as last seen and glides toward each new report.
+function stepRemote(c, dt) {
+  const n = c.net; if (!n) return; n.d += n.v * Math.cos(n.phi) / (1 + n.x * track.at(n.d).k) * dt; const k = ease(dt, 9), far = Math.abs(n.d - c.d) > 40;
+  c.d = far ? n.d : c.d + n.v * Math.cos(n.phi) * dt + (n.d - c.d - n.v * Math.cos(n.phi) * dt) * k; for (const q of ['x', 'v', 'psi', 'phi', 'steer']) c[q] += (n[q] - c[q]) * (far ? 1 : k);
+}
+
 // Advances the race and returns what happened: 'go' | 'node' | 'lap' | 'finish' | {hit}.
 export function stepRace(race, input, dt, hd) {
   const ev = [];
   if (race.count > 0) { race.count -= dt; if (race.count <= 0) ev.push('go'); else return ev; }
   race.time += dt;
   const p = race.player, lap0 = Math.floor(p.d / track.len), T = dt * hd.pace;
-  for (const c of race.cars) c === p ? stepPlayer(c, input, T, hd, power => ev.push({ hit: power }), race.spec) : stepRival(c, race, T);
+  for (const c of race.cars) c === p ? stepPlayer(c, input, T, hd, power => ev.push({ hit: power }), race.spec) : c.remote ? stepRemote(c, T) : stepRival(c, race, T);
 
   stepObstacles(race, T, (power, what) => ev.push({ hit: power, what }));
 
@@ -211,16 +219,17 @@ export function stepRace(race, input, dt, hd) {
     if (Math.abs(dd) > 4.4 || Math.abs(dx) > 2) continue;
     if (2 - Math.abs(dx) < (4.4 - Math.abs(dd)) * 0.8) {          // side swipe
       const push = (2 - Math.abs(dx)) / 2 * (dx < 0 ? -1 : 1);
-      a.x = clamp(a.x - push, -HW + 1.1, HW - 1.1); b.x = clamp(b.x + push, -HW + 1.1, HW - 1.1);
+      if (!a.remote) a.x = clamp(a.x - push, -HW + 1.1, HW - 1.1); if (!b.remote) b.x = clamp(b.x + push, -HW + 1.1, HW - 1.1);
     } else {                                                       // nose to tail
       const [f, r] = dd > 0 ? [b, a] : [a, b], over = (4.4 - Math.abs(dd)) / 2;
-      f.d += over; r.d -= over;
-      if (r.v > f.v) { if (a === p) ev.push({ hit: r.v - f.v }); const v = r.v; r.v = f.v * 0.94; f.v = f.v * 0.4 + v * 0.6; }
+      if (!f.remote) f.d += over; if (!r.remote) r.d -= over;
+      if (r.v > f.v) { if (a === p) ev.push({ hit: r.v - f.v }); const v = r.v, w = f.v; if (!r.remote) r.v = w * 0.94; if (!f.remote) f.v = w * 0.4 + v * 0.6; }
     }
   }
 
-  for (const c of race.cars) if (!c.finish && c.d >= LAPS * track.len) { c.finish = race.time; if (c === p) { race.done = true; ev.push('finish'); } }
-  if (nodeGap(race) <= 0) { race.nextNode++; race.shifts++; ev.push('node'); }
+  for (const c of race.cars) if (!c.remote && !c.finish && c.d >= LAPS * track.len) { c.finish = race.time; if (c === p) { race.done = true; ev.push('finish'); } }
+  // Online the whole field changes style together, when the first car reaches the node: the host decides, the others follow.
+  if (race.online ? (race.host ? race.shifts < NODES && race.cars.some(c => c.d >= race.nodes[race.nextNode]) : race.shifts < race.shiftTo) : nodeGap(race) <= 0) { race.nextNode++; race.shifts++; ev.push('node'); }
   if (!race.done && Math.floor(p.d / track.len) > Math.max(lap0, 0)) ev.push('lap');
   return ev;
 }

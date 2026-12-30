@@ -17,4 +17,4 @@
 | Music: Action Track (`guitar`) | [LushoGames](https://opengameart.org/content/action-track) | CC0 |
 | Fonts: Sofia Sans, Orbitron, Press Start 2P, Bangers | Google Fonts, via Fontsource | SIL OFL 1.1 |
 
-Built with [three.js](https://threejs.org) (MIT).
+Built with [three.js](https://threejs.org) (MIT) and [PeerJS](https://peerjs.com) (MIT).

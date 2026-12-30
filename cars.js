@@ -11,7 +11,11 @@ const HEX = COLORS.map(c => c[1]);
 export const garage = { car: 0, color: 0 };
 // PAINT[id] is the colour of car id. The player takes the chosen colour and the rivals share the rest.
 export const PAINT = [...HEX];
+// Online: car number and colour number of every racer, you first. Null means the usual line-up.
+export let lineup = null;
+export function setLineup(list) { lineup = list.map(g => g.car); PAINT.splice(0, PAINT.length, ...list.map(g => HEX[g.color])); }
 export function choose(car, color) {
+  lineup = null;
   garage.car = (car + CARS.length) % CARS.length; garage.color = (color + COLORS.length) % COLORS.length;
-  PAINT.splice(0, COLORS.length, HEX[garage.color], ...HEX.filter((_, i) => i !== garage.color));
+  PAINT.splice(0, PAINT.length, HEX[garage.color], ...HEX.filter((_, i) => i !== garage.color));
 }

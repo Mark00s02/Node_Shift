@@ -12,7 +12,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { AfterimagePass } from 'three/addons/postprocessing/AfterimagePass.js';
 import { track, layout, height, HW, rng, clamp, ease, wrapPi, gateAt, nextModeOf, reachOf } from './sim.js';
 import { MODES } from './modes.js';
-import { CARS, PAINT, garage } from './cars.js';
+import { CARS, PAINT, garage, lineup } from './cars.js';
 import { KINDS } from './obstacles.js';
 
 export const lib = { cars: {}, city: {}, tex: {}, sky: {} };
@@ -125,7 +125,7 @@ function obstacleKit(S) {
 }
 
 // Rival line-up for a style, with the player's chosen car in front.
-export const roster = (rivals, kind = 'low') => [CARS[garage.car][kind], ...rivals];
+export const roster = (rivals, kind = 'low') => lineup ? lineup.map(n => CARS[n][kind]) : [CARS[garage.car][kind], ...rivals];
 // adapt(oldMaterial, isPaint) returns the style's version of a material.
 export function buildCar(name, adapt, cabin = false) {
   const src = lib.cars[name], g = new THREE.Group(), cache = new Map(), wheels = [];
@@ -680,7 +680,7 @@ export function createShowroom(renderer) {
   const comp = new EffectComposer(renderer, new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 })); comp.setPixelRatio(1); comp.addPass(new RenderPass(scene, cam)); comp.addPass(new OutputPass());
   let shown = '', car = null, angle = 0.75;
   return {
-    resize(w, h) { renderer.setSize(w, h, false); comp.setSize(w, h); cam.aspect = w / h; const wide = w > h; cam.setViewOffset(w, h, wide ? -w * 0.1 : 0, wide ? h * 0.01 : h * 0.04, w, h); cam.position.set(0, 2.7, wide ? 11 : 17); cam.lookAt(0, 0.75, 0); cam.updateProjectionMatrix(); },
+    resize(w, h, panel) { renderer.setSize(w, h, false); comp.setSize(w, h); cam.aspect = w / h; const wide = w > h; cam.setViewOffset(w, h, wide ? -w * (panel ? 0.22 : 0.1) : 0, wide ? h * 0.01 : h * (panel ? -0.12 : 0.04), w, h); cam.position.set(0, 2.7, wide ? 11 : 17); cam.lookAt(0, 0.75, 0); cam.updateProjectionMatrix(); },
     render(dt) {
       const id = garage.car + PAINT[0];
       if (id !== shown) {

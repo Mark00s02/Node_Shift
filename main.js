@@ -1,13 +1,16 @@
 import * as THREE from 'three';
-import { track, map, setMap, newRace, stepRace, autopilot, modeOf, nextModeOf, nodeGap, standings, resetObstacles, clamp, CARS as GRID, LAPS, NODES } from './sim.js';
+import { track, map, setMap, newRace, stepRace, autopilot, modeOf, nextModeOf, nodeGap, standings, resetObstacles, clamp, LAPS, NODES } from './sim.js';
 import { MODES } from './modes.js';
 import { MAPS } from './maps.js';
-import { CARS, COLORS, PAINT, garage, choose } from './cars.js';
+import { CARS, COLORS, PAINT, garage, choose, setLineup } from './cars.js';
+import * as online from './net.js';
 import { loadAll, createStyle, createShowroom } from './scene3d.js';
 import { create2D } from './scene2d.js';
 
 const $ = id => document.getElementById(id), frame = $('frame'), gl = $('gl'), px = $('px'), snap = $('snap'), hud = $('hud');
 const title = s => s.toLowerCase().replace(/(^|\s)[a-z]/g, c => c.toUpperCase()).replace('Gt', 'GT');
+const { net } = online, NOBODY = { steer: 0, gas: 0, brake: 0, nitro: false, drift: false };
+let names = [], run = 0, green = null, overview = 0;
 const NAMES = ['YOU', 'VEGA', 'KURO', 'MOSS', 'JINX', 'FROST'], pen = px.getContext('2d');
 const forced = new URLSearchParams(location.search).get('mode');
 let renderer, showroom, race, styles = {}, state = 'loading', current = null, shake = 0, slow = 0, snapT = 0, slowFrames = 0, last = 0, clock = 0;
@@ -18,12 +21,13 @@ const keys = new Set(), GAME_KEYS = /^(Arrow|Space|Shift|Key[WASD]$)/;
 const COMMANDS = {
   menu: { ok: () => start(), left: () => pick(-1, 0), right: () => pick(1, 0), up: () => pick(0, -1), down: () => pick(0, 1) },
   race: { pause: () => pause(true) },
-  paused: { ok: () => pause(false), pause: () => pause(false), restart: () => restart(), garage: () => menu() },
-  done: { ok: () => start(), restart: () => start(), garage: () => menu() },
+  paused: { ok: () => pause(false), pause: () => pause(false), restart: () => restart(), garage: () => race.online || menu() },
+  done: { ok: () => again(), restart: () => again(), garage: () => race.online || menu() },
 };
 const command = c => COMMANDS[state]?.[c]?.();
 const KEYMAP = { Enter: 'ok', Escape: 'pause', KeyP: 'pause', KeyR: 'restart', KeyG: 'garage', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down' };
 addEventListener('keydown', e => {
+  if (e.target.closest?.('input, select')) { if (e.code === 'Enter' && e.target.id === 'code') $('join').click(); return; }
   if (GAME_KEYS.test(e.code) && (state === 'race' || state === 'menu') && !(e.code === 'Space' && e.target.closest('button'))) e.preventDefault();
   if (e.repeat) return; keys.add(e.code); wakeAudio();
   if (e.code === 'KeyM') setMute(!muted); else if (e.code === 'KeyN') { musicOn = !musicOn; toast(musicOn ? 'MUSIC ON' : 'MUSIC OFF'); }
@@ -31,7 +35,7 @@ addEventListener('keydown', e => {
 });
 addEventListener('keyup', e => keys.delete(e.code));
 addEventListener('pointerdown', () => wakeAudio());
-addEventListener('blur', () => { keys.clear(); if (state === 'race') pause(true); });
+addEventListener('blur', () => { keys.clear(); if (state === 'race' && !race.online) pause(true); });
 const down = (...k) => k.some(x => keys.has(x)) ? 1 : 0;
 
 // Standard controller: stick or d-pad steers, RT gas, LT brake, A nitro, X or B drift, Start pauses.
@@ -90,7 +94,7 @@ function engineSound(p, on) {
 
 // ---------- frame, styles, node shift ----------
 function layoutFrame() {
-  if (state === 'menu') { frame.style.width = '100vw'; frame.style.height = '100vh'; const q = Math.min(devicePixelRatio, 1.5); return showroom.resize(Math.round(innerWidth * q), Math.round(innerHeight * q)); }
+  if (state === 'menu') { frame.style.width = '100vw'; frame.style.height = '100vh'; const q = Math.min(devicePixelRatio, 1.5); return showroom.resize(Math.round(innerWidth * q), Math.round(innerHeight * q), !$('online').hidden); }
   const a = MODES[current].aspect, w = innerWidth, h = innerHeight, W = a ? Math.min(w, h * a) : w, H = a ? Math.min(h, w / a) : h;
   frame.style.width = W + 'px'; frame.style.height = H + 'px';
   const q = Math.min(1, 1920 / W) * Math.min(devicePixelRatio, 1.5);
@@ -128,12 +132,17 @@ function drawMap() {
 }
 function drawHud() {
   const p = race.player, { g, rev } = gearOf(p.v), rank = standings(race).indexOf(p) + 1, next = MODES[nextModeOf(race)], gap = nodeGap(race);
-  $('pos').innerHTML = `${rank}<small>/${GRID}</small>`; $('lap').textContent = `LAP ${clamp(Math.floor(p.d / track.len) + 1, 1, LAPS)}/${LAPS}`; $('time').textContent = fmt(race.time);
+  $('pos').innerHTML = `${rank}<small>/${race.cars.length}</small>`; $('lap').textContent = `LAP ${clamp(Math.floor(p.d / track.len) + 1, 1, LAPS)}/${LAPS}`; $('time').textContent = fmt(race.time);
   $('speed').textContent = Math.round(p.v * 3.6); $('gear').textContent = p.v < 1 ? 'N' : g; $('rev').style.setProperty('--v', rev); $('nos').style.setProperty('--v', p.nitro); $('nos').classList.toggle('on', p.boosting);
   $('next').innerHTML = next ? `NODE ${race.nextNode + 1}/${NODES} <b style="color:${next.color}">${next.name}</b> ${Math.max(0, Math.round(gap))} m` : 'LAST STYLE: RACE TO THE FINISH'; $('lines').hidden = !(p.boosting && current === 'cel');
   dot.clearRect(0, 0, 160, 160); dot.lineJoin = 'round'; dot.lineWidth = 7; dot.strokeStyle = '#000a'; dot.stroke(mapLine); dot.lineWidth = 3; dot.strokeStyle = '#fff'; dot.stroke(mapLine);
   const mark = (s, c, r) => { const [x, y] = B(track.place(s)); dot.fillStyle = c; dot.beginPath(); dot.arc(x, y, r, 0, 7); dot.fill(); };
   if (gap < Infinity) mark(p.d + gap, next.color, 6); [...race.cars].reverse().forEach(c => mark(c.d, PAINT[c.id], c.id ? 4 : 6));
+}
+// Online: who is where, by car colour. Rebuilt four times a second.
+function drawOrder() {
+  $('order').hidden = !race.online; if (!race.online || clock < overview) return; overview = clock + 0.25;
+  $('order').replaceChildren(...standings(race).map(c => { const row = document.createElement('div'), chip = document.createElement('i'); chip.style.background = PAINT[c.id]; row.append(chip, names[c.id]); row.className = c.id ? '' : 'me'; return row; })); if (state === 'done') results();
 }
 function toast(text) { const e = $('toast'); e.textContent = text; e.classList.remove('show'); void e.offsetWidth; e.classList.add('show'); }
 function flash(text) { const e = $('big'); e.textContent = text; e.classList.remove('show'); void e.offsetWidth; e.classList.add('show'); }
@@ -154,34 +163,82 @@ function calibrate(S) {
   const ctx = renderer.getContext(), buf = new Uint8Array(4), once = () => { S.render(race, 0.016, 0, 0); ctx.readPixels(0, 0, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, buf); };
   do { once(); if (S.known || S.size) return; once(); const t = performance.now(); for (let i = 0; i < 4; i++) once(); if ((performance.now() - t) / 4 < 15) return; } while (S.lower());
 }
+// What the host decides before an online race. The grid is dealt at random, so nobody always starts in front.
+function planRace() {
+  const circuit = net.map < 0 ? fromBag('map', MAPS.map((_, i) => i), 1)[0] : net.map, order = fromBag('style', Object.keys(MODES), NODES + 1); if (MODES[forced]) { order.unshift(forced); order.splice(order.indexOf(forced, 1) > 0 ? order.indexOf(forced, 1) : NODES + 1, 1); }
+  setMap(circuit); const r = newRace(order), grid = online.dealGrid(NAMES.slice(1).map(title));
+  return { map: circuit, order, nodes: r.nodes, obstacles: r.obstacles.map(o => [o.kind, o.s, o.x, o.turn]), grid, you: grid.findIndex(g => g.seat === 0) };
+}
+function start() {
+  if (state === 'loading' || net.role === 'guest') return; if (net.role !== 'host') return begin(); const plan = planRace(); online.announce(plan); begin(plan);
+}
 // A new race: random circuit, five random styles, four random node positions. Only those five worlds are built.
-async function start() {
-  if (state === 'loading') return; show('loading'); snapT = 0; shake = 0;
-  const circuit = fromBag('map', MAPS.map((_, i) => i), 1)[0], names = Object.keys(MODES);
-  const order = fromBag('style', names, NODES + 1); if (MODES[forced]) order.splice(0, order.length, forced, ...order.filter(m => m !== forced)); order.length = NODES + 1;
-  setMap(circuit); drawMap(); $('circuit').textContent = title(map.name); $('loadtext').textContent = `${LAPS} laps, ${NODES} nodes. Watch for the warning signs.`; $('route').style.setProperty('--v', 0); await breathe();
+async function begin(plan) {
+  const mine = ++run, stale = () => mine !== run; green = false; online.setDriving(false); show('loading'); snapT = 0; shake = 0;
+  const circuit = plan?.map ?? fromBag('map', MAPS.map((_, i) => i), 1)[0];
+  const order = plan?.order ?? fromBag('style', Object.keys(MODES), NODES + 1); if (!plan && MODES[forced]) order.splice(0, order.length, forced, ...order.filter(m => m !== forced)); order.length = NODES + 1;
+  setMap(circuit); drawMap(); $('circuit').textContent = title(map.name); $('loadtext').textContent = `${LAPS} laps, ${NODES} nodes. Watch for the warning signs.`; $('route').style.setProperty('--v', 0); await breathe(); if (stale()) return;
   try {
-    Object.values(styles).forEach(S => S.dispose?.()); styles = {}; race = newRace(order, CARS[garage.car]);
+    Object.values(styles).forEach(S => S.dispose?.()); styles = {}; if (plan) {
+      const line = [plan.you, ...plan.grid.keys()].filter((g, i, a) => a.indexOf(g) === i), grid = line.map(g => plan.grid[g]); setLineup(grid); names = grid.map((g, i) => (i ? online.cleanName(g.name) : 'You'));
+      race = newRace(order, CARS[grid[0].car], { places: line, humans: grid.map(g => !!g.human), host: net.role === 'host' }); race.nodes = plan.nodes;
+      race.obstacles = plan.obstacles.map(([kind, s, x, turn]) => { const home = { s, x, y: 0, tilt: 0, roll: 0, hit: false, moving: false }; return { kind, turn, home, ...home }; });
+    } else { names = NAMES.map(title); race = newRace(order, CARS[garage.car]); }
     for (const [i, m] of order.entries()) {
       if (MODES[m].flat) styles[m] = create2D(renderer, m); else { styles[m] = createStyle(renderer, m); current = m; layoutFrame(); calibrate(styles[m]); }
-      $('route').style.setProperty('--v', (i + 1) / order.length); await breathe();
+      $('route').style.setProperty('--v', (i + 1) / order.length); await breathe(); if (stale()) return;
     }
-    setMode(modeOf(race)); show('race');
+    if (plan) { $('loadtext').textContent = 'Waiting for the others'; online.built(); while (!green) { await breathe(); if (stale()) return; } }
+    setMode(modeOf(race)); show('race'); online.setDriving(!!plan);
   } catch (e) { fail(e); }
 }
-function restart() { const { order, nodes, spec, obstacles } = race; race = newRace(order, spec); race.nodes = nodes; race.obstacles = obstacles; resetObstacles(race); shake = snapT = 0; setMode(modeOf(race)); show('race'); }
-function pause(on) { show(on ? 'paused' : 'race'); }
-function menu() { show('menu'); current = null; snapT = 0; snap.hidden = px.hidden = true; gl.hidden = false; document.body.dataset.mode = 'modern'; layoutFrame(); pick(0, 0); music('menu'); }
+function restart() { if (race.online) return; const { order, nodes, spec, obstacles } = race; race = newRace(order, spec); race.nodes = nodes; race.obstacles = obstacles; resetObstacles(race); shake = snapT = 0; setMode(modeOf(race)); show('race'); }
+function pause(on) { $('pausehead').textContent = race.online ? 'Still racing' : 'Paused'; $('pausenote').hidden = $('quit').hidden = !race.online; $('restart').hidden = $('paused').querySelector('.garage').hidden = race.online; show(on ? 'paused' : 'race'); }
+const again = () => (race.online ? net.role === 'host' && (online.back(), menu()) : start());
+function menu() { run++; online.setDriving(false); show('menu'); current = null; snapT = 0; snap.hidden = px.hidden = true; gl.hidden = false; document.body.dataset.mode = 'modern'; layoutFrame(); pick(0, 0); music('menu'); drawLobby(); }
 function pick(car, color) {
-  choose(garage.car + car, garage.color + color); const c = CARS[garage.car]; $('carname').textContent = title(c.name); [...$('paints').children].forEach((b, i) => b.setAttribute('aria-pressed', i === garage.color)); document.body.style.setProperty('--c', PAINT[0]);
+  if (net.role === 'guest' && car + color === 0) return; if (net.role) return online.choosing((garage.car + car + CARS.length) % CARS.length, (garage.color + color + COLORS.length) % COLORS.length);
+  wear(garage.car + car, garage.color + color);
+}
+function wear(car, color) {
+  choose(car, color); const c = CARS[garage.car]; $('carname').textContent = title(c.name); [...$('paints').children].forEach((b, i) => b.setAttribute('aria-pressed', i === garage.color)); document.body.style.setProperty('--c', PAINT[0]);
   for (const k of ['top', 'accel', 'turn', 'nitro']) $('s-' + k).style.setProperty('--v', clamp((c[k] - (k === 'top' ? 0.9 : 0.7)) / (k === 'top' ? 0.17 : 0.7), 0.08, 1));
   try { localStorage.garage = JSON.stringify(garage); } catch { /* private window: the choice just is not remembered */ }
 }
 function finish() {
-  show('done'); const s = standings(race), place = s.indexOf(race.player) + 1; $('result').textContent = place === 1 ? 'You won' : `You finished ${place}${['', 'st', 'nd', 'rd'][place] || 'th'}`;
-  $('table').innerHTML = s.map((c, i) => `<tr class="${c.id ? '' : 'me'}"><td>${i + 1}</td><td><span style="background:${PAINT[c.id]}"></span>${title(NAMES[c.id])}</td><td>${c.finish ? fmt(c.finish) : '+' + Math.max(1, Math.round(race.player.d - c.d)) + ' m'}</td></tr>`).join('');
+  show('done'); results(); const o = race.online; $('again').textContent = o ? 'Back to lobby' : 'Next race'; $('again').hidden = o && net.role !== 'host'; $('done').querySelector('.garage').hidden = o; $('quit2').hidden = !o; $('donenote').hidden = !o; $('donenote').textContent = net.role === 'host' ? 'Going back ends the race for anyone still driving.' : 'The host takes everyone back to the lobby.';
 }
-$('go').onclick = start; $('again').onclick = start; $('resume').onclick = () => pause(false); $('restart').onclick = restart;
+function results() {
+  const s = standings(race), place = s.indexOf(race.player) + 1; $('result').textContent = place === 1 ? 'You won' : `You finished ${place}${['', 'st', 'nd', 'rd'][place] || 'th'}`;
+  $('table').innerHTML = s.map((c, i) => `<tr class="${c.id ? '' : 'me'}"><td>${i + 1}</td><td><span style="background:${PAINT[c.id]}"></span>${names[c.id]}</td><td>${c.finish ? fmt(c.finish) : race.online ? Math.max(1, Math.round(LAPS * track.len - c.d)) + ' m to go' : '+' + Math.max(1, Math.round(race.player.d - c.d)) + ' m'}</td></tr>`).join('');
+}
+
+// ---------- lobby ----------
+const HOOKS = {
+  race: () => race, lobby: () => { const me = net.players.find(p => p.seat === net.seat); if (me && state === 'menu') wear(me.car, me.color); drawLobby(); }, begin: plan => begin(plan), go: () => { green = true; },
+  waiting: () => { $('loadtext').textContent = `Waiting for ${online.missing().join(', ')}`; }, back: () => { if (state !== 'menu') menu(); HOOKS.lobby(); }, lost: () => { if (state !== 'menu') menu(); drawLobby(); note('The lobby was closed.'); $('online').hidden = false; },
+  left(g) { const c = race?.cars.find(c => c.g === g); if (!c || !race.online) return; toast(`${names[c.id]} left`); race.humans[race.cars.indexOf(c)] = false; if (race.host) Object.assign(c, { remote: false, lane: c.x }); },
+};
+const note = text => { $('netnote').textContent = text; };
+function drawLobby() {
+  document.body.dataset.net = net.role || ''; if (net.role) $('online').hidden = false; if (state === 'menu') layoutFrame(); [...$('paints').children].forEach((b, i) => { b.disabled = net.players.some(p => p.seat !== net.seat && p.color === i); }); $('go').disabled = net.role === 'guest'; $('go').textContent = net.role === 'guest' ? (net.racing ? 'Race running' : 'Host starts') : 'Start race'; if (!net.role) return;
+  $('lobbycode').textContent = net.code; $('circuits').value = net.map; $('fill').checked = net.fill; $('circuits').disabled = $('fill').disabled = net.role === 'guest';
+  $('seats').replaceChildren(...Array.from({ length: online.SEATS }, (_, s) => { const p = net.players.find(p => p.seat === s), li = document.createElement('li'), chip = document.createElement('i'), who = document.createElement('b'), what = document.createElement('span');
+    if (p) { chip.style.background = COLORS[p.color][1]; who.textContent = p.name + (s === net.seat ? ' (you)' : s === 0 ? ' (host)' : ''); what.textContent = title(CARS[p.car].name); } else { li.className = 'free'; who.textContent = net.fill ? 'Computer rival' : 'Empty'; } li.append(chip, who, what); return li; }));
+  if (net.role === 'guest') note(net.racing ? 'A race is running. You are in the next one.' : ''); else note(net.players.length > 1 ? '' : 'Friends can join with this code at mark00s02.github.io/Node_Shift');
+}
+async function connect(how) {
+  const me = { name: $('name').value, car: garage.car, color: garage.color }; try { localStorage.racer = online.cleanName(me.name); } catch { /* private window */ } note('Connecting'); $('open').disabled = $('join').disabled = true;
+  try { await (how === 'host' ? online.host(me, HOOKS) : online.join($('code').value, me, HOOKS)); HOOKS.lobby(); } catch (e) { online.leave(); drawLobby(); note(e.message); } $('open').disabled = $('join').disabled = false;
+}
+const quit = () => { online.leave(); if (state !== 'menu') menu(); drawLobby(); note(''); };
+$('play').onclick = () => { $('online').hidden = !$('online').hidden; layoutFrame(); if (!$('online').hidden) $('name').focus(); }; $('open').onclick = () => connect('host'); $('join').onclick = () => connect('join'); $('leave').onclick = $('quit').onclick = $('quit2').onclick = quit;
+$('copy').onclick = () => navigator.clipboard.writeText(net.code).then(() => note('Code copied.'), () => note('Select the code and copy it.')); $('circuits').append(...[['Random', -1], ...MAPS.map((m, i) => [title(m.name), i])].map(([t, v]) => new Option(t, v)));
+$('circuits').onchange = e => online.setup({ map: +e.target.value }); $('fill').onchange = e => online.setup({ fill: e.target.checked }); try { $('name').value = localStorage.racer || ''; } catch { /* private window */ }
+// Browsers stop drawing a hidden tab. An online race has to go on for the others.
+let hiddenAt = 0; setInterval(() => { const now = performance.now(), gone = Math.min(1.5, (now - hiddenAt) / 1000); hiddenAt = now; if (!document.hidden || !race?.online || !['race', 'paused', 'done'].includes(state)) return; for (let i = 0; i < gone * 30; i++) tick(1 / 30); online.sync(race, now); }, 200);
+
+$('go').onclick = start; $('again').onclick = again; $('resume').onclick = () => pause(false); $('restart').onclick = restart;
 document.querySelectorAll('.garage').forEach(b => { b.onclick = menu; });
 $('prev').onclick = () => pick(-1, 0); $('nextcar').onclick = () => pick(1, 0);
 $('paints').append(...COLORS.map(([name, c], i) => { const b = document.createElement('button'); b.style.setProperty('--p', c); b.ariaLabel = name; b.onclick = () => pick(0, i - garage.color); return b; }));
@@ -190,7 +247,7 @@ function tick(dt) {
   const n0 = Math.ceil(race.count), human = state === 'race' && !race.done;
   // Two fixed sub-steps keep collisions solid when the frame rate drops.
   slow = Math.max(0, slow - dt * 1.4); const T = dt * (1 - slow * 0.6);
-  for (let i = 0; i < 2; i++) for (const e of stepRace(race, human ? input() : autopilot(race), T / 2, MODES[current])) {
+  for (let i = 0; i < 2; i++) for (const e of stepRace(race, race.done ? autopilot(race) : human ? input() : NOBODY, T / 2, MODES[current])) {
     if (e === 'node') shiftWorld(modeOf(race));
     else if (e === 'go' && human) { flash('GO!'); snd?.tone('square', 880, 880, 0.5, 0.1); }
     else if (e === 'lap' && human) flash(Math.floor(race.player.d / track.len) + 1 === LAPS ? 'FINAL LAP' : `LAP ${Math.floor(race.player.d / track.len) + 1}`);
@@ -203,7 +260,7 @@ function tick(dt) {
 function loop(now) {
   requestAnimationFrame(loop); const raw = (now - last) / 1000, dt = Math.min(0.05, raw); last = now; pollPad(); mixMusic(dt); if (state === 'loading') { if (race) engineSound(race.player, false); return; }
   if (state === 'menu') { showroom.render(dt); if (race) engineSound(race.player, false); return; }
-  if (state !== 'paused') { clock += dt; tick(dt); draw(dt); drawHud(); drawSnap(dt); }
+  if (state !== 'paused' || race.online) { clock += dt; tick(dt); draw(dt); drawHud(); drawOrder(); drawSnap(dt); if (race.online) online.sync(race, now); }
   engineSound(race.player, state === 'race');
   // Slow GPU: lower the internal resolution of the sharp 3D styles step by step.
   if (state === 'race' && raw < 0.2 && !styles[current].size && !MODES[current].flat) { slowFrames = raw > 1 / 50 ? slowFrames + 1 : Math.max(0, slowFrames - 2); if (slowFrames > 50) { slowFrames = 0; styles[current].lower(); } }
@@ -216,5 +273,5 @@ try {
   await loadAll(p => { $('loadtext').textContent = `Loading cars and circuits, ${Math.round(p * 100)}%`; }); showroom = createShowroom(renderer);
   try { const g = JSON.parse(localStorage.garage); if (CARS[g.car] && Number.isInteger(g.color)) choose(g.car, g.color); } catch { /* first visit */ }
   menu(); requestAnimationFrame(loop);
-  window.game = { get race() { return race; }, get mode() { return current; }, get state() { return state; }, get styles() { return styles; }, get song() { return song; }, tracks, start, renderer, garage };
+  window.game = { get race() { return race; }, get mode() { return current; }, get state() { return state; }, get styles() { return styles; }, get song() { return song; }, tracks, start, renderer, garage, net };
 } catch (e) { fail(e); }
