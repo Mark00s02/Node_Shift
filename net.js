@@ -8,7 +8,7 @@ import { MAPS } from './maps.js';
 import { KINDS } from './obstacles.js';
 import { CARS, COLORS } from './cars.js';
 
-export const SEATS = 6, VERSION = 1;
+export const SEATS = 6, VERSION = 2;
 const LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', ID = c => 'node-shift-lobby-' + c, num = Number.isFinite, int = (v, n) => Number.isInteger(v) && v >= 0 && v < n, r3 = v => Math.round(v * 1000) / 1000;
 export const cleanName = s => String(s ?? '').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 14) || 'Player';
 // players: [{ seat, name, car, color }], the host is seat 0. map: circuit number, or -1 for a random one.

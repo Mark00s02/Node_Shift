@@ -7,11 +7,12 @@ import { mergeGeometries, mergeVertices, toCreasedNormals } from 'three/addons/u
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { AfterimagePass } from 'three/addons/postprocessing/AfterimagePass.js';
 import { track, layout, height, HW, rng, clamp, ease, wrapPi, gateAt, nextModeOf, reachOf } from './sim.js';
-import { MODES } from './modes.js';
+import { MODES, inkOn } from './modes.js';
 import { CARS, PAINT, garage, lineup } from './cars.js';
 import { KINDS } from './obstacles.js';
 
@@ -209,6 +210,9 @@ export function treeGeometry(kind) {
   } else if (kind === 'cone') {
     trunk.push(plain(new THREE.CylinderGeometry(0.25, 0.35, 2, 6).translate(0, 1, 0)));
     for (let i = 0; i < 3; i++) leaf.push(plain(new THREE.ConeGeometry(2.3 - i * 0.55, 2.8, 7).translate(0, 3 + i * 1.6, 0)));
+  } else if (kind === 'ball') {
+    trunk.push(plain(new THREE.CylinderGeometry(0.3, 0.42, 3, 10).translate(0, 1.5, 0)));
+    for (const [x, y, z, q] of [[0, 4.6, 0, 1.9], [1.1, 3.8, 0.5, 1.2], [-1, 4, -0.6, 1.3]]) leaf.push(plain(new THREE.SphereGeometry(q, 14, 10).translate(x, y, z)));
   } else {  // a crown of leaf cards
     trunk.push(plain(new THREE.CylinderGeometry(0.14, 0.26, 4, 7).translate(0, 2, 0)));
     for (let i = 0; i < 260; i++) {
@@ -266,27 +270,21 @@ function startLine(scene, wrap) {
   const post = wrap(new THREE.MeshBasicMaterial({ color: '#d8dde2' }));
   for (const side of [-1, 1]) { const q = track.place(0, side * (HW + 1.2)); mesh(scene, new THREE.BoxGeometry(0.5, 9, 0.5).applyMatrix4(mat4(q.x, q.y + 4.5, q.z, q.th)), post); }
 }
+// A blow-up arch like the ones at rallies, striped in the colour of the style behind it.
 function makeGate(scene) {
-  const g = new THREE.Group(), u = { t: { value: 0 }, c: { value: new THREE.Color() } };
-  const portal = new THREE.Mesh(new THREE.CircleGeometry(HW + 1.4, 40), new THREE.ShaderMaterial({
-    uniforms: u, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
-    vertexShader: 'varying vec2 q; void main(){ q = uv*2.-1.; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
-    fragmentShader: `uniform float t; uniform vec3 c; varying vec2 q; void main(){ float r=length(q), a=atan(q.y,q.x);
-      float s=.5+.5*sin(a*5.+r*14.-t*6.); float e=smoothstep(.45,1.,r); vec2 g=abs(fract(q*9.+vec2(0.,t))-.5); float l=step(.46,max(g.x,g.y));
-      gl_FragColor=vec4(c*(e*(.6+s)+l*.22+.06),1.); }` }));
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(HW + 1.5, 0.45, 8, 40), new THREE.MeshBasicMaterial({ fog: false }));
-  const cv = Object.assign(document.createElement('canvas'), { width: 512, height: 128 }), tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
-  const sign = new THREE.Mesh(new THREE.PlaneGeometry(15, 3.75), new THREE.MeshBasicMaterial({ map: tex, transparent: true, fog: false }));
-  sign.rotation.y = Math.PI; sign.position.y = 12.2; ring.position.y = portal.position.y = 2;
-  g.add(portal, ring, sign); scene.add(g);
-  let shown;
-  return (race, t) => {
+  const g = new THREE.Group(), R = HW + 1.7, tube = canvasTex(512, 32, () => {}), cloth = canvasTex(1024, 192, () => {}), strip = canvasTex(8, 64, () => {}), flat = o => new THREE.MeshBasicMaterial({ fog: false, ...o });
+  const arch = new THREE.Mesh(new THREE.TorusGeometry(R, 0.85, 12, 48, Math.PI).scale(1, 0.95, 1), flat({ map: tube })), sign = new THREE.Mesh(new THREE.PlaneGeometry(14, 2.625), flat({ map: cloth })), back = new THREE.Mesh(new THREE.PlaneGeometry(14, 2.625), flat({ color: '#d8d8d2' }));
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(HW * 2, 3).rotateX(-Math.PI / 2), flat({ map: strip })); sign.rotation.y = Math.PI; sign.position.set(0, R * 0.95 - 1.2, -0.95); back.position.set(0, R * 0.95 - 1.2, -0.9); floor.position.y = 0.22;
+  g.add(arch, sign, back, floor); scene.add(g); let shown, first = true;
+  return race => {
+    // Drawn once behind the loading screen, so the graphics card has it ready.
+    if (first) { first = false; const p = track.place(race.player.d + 30); g.position.set(p.x, p.y, p.z); return; }
     const at = gateAt(race); g.visible = at !== null; if (!g.visible) return;
-    const p = track.place(at), next = MODES[nextModeOf(race)]; g.position.set(p.x, p.y, p.z); g.rotation.y = p.th; u.t.value = t;
-    if (shown === next) return; shown = next;
-    u.c.value.set(next.color); ring.material.color.set(next.color);
-    const c = cv.getContext('2d'); c.fillStyle = '#05060cdd'; c.fillRect(0, 0, 512, 128); c.strokeStyle = c.fillStyle = next.color; c.lineWidth = 6; c.strokeRect(5, 5, 502, 118);
-    c.textAlign = 'center'; c.font = 'italic 900 66px "Sofia Sans Extra Condensed"'; c.fillText(next.name, 256, 64, 470); c.font = '500 27px "Sofia Sans Semi Condensed"'; c.fillText(next.sub, 256, 102, 470); tex.needsUpdate = true;
+    const p = track.place(at), next = MODES[nextModeOf(race)]; g.position.set(p.x, p.y, p.z); g.rotation.y = p.th; if (shown === next) return; shown = next;
+    const paint = (t, f) => { f(t.image.getContext('2d'), t.image.width, t.image.height); t.needsUpdate = true; };
+    paint(tube, (c, w, h) => { for (let i = 0; i < 10; i++) { c.fillStyle = i % 2 ? '#f3f0e8' : next.color; c.fillRect(i * w / 10, 0, w / 10 + 1, h); } const l = c.createLinearGradient(0, 0, 0, h); [[0, '#0003'], [0.25, '#0000'], [0.5, '#0003'], [0.75, '#0007'], [1, '#0003']].forEach(a => l.addColorStop(...a)); c.fillStyle = l; c.fillRect(0, 0, w, h); });
+    paint(strip, (c, w, h) => { for (let i = 0; i < 4; i++) { c.fillStyle = i % 2 ? '#f3f0e8' : next.color; c.fillRect(0, i * h / 4, w, h / 4); } });
+    paint(cloth, (c, w, h) => { c.fillStyle = next.color; c.fillRect(0, 0, w, h); c.fillStyle = inkOn(next.color); c.textAlign = 'center'; c.font = 'italic 900 176px "Sofia Sans Extra Condensed"'; c.fillText(next.name, w / 2, h * 0.8, w - 60); });
   };
 }
 function carKit(scene, car, wrap, o) {
@@ -338,6 +336,10 @@ const CAMS = {
   sketch:  { dist: 6.2, up: 2.1, look: 1.0, fov: 60, kick: 16, lag: 5 },
   ascii:   { dist: 7.5, up: 3.4, look: 1.0, fov: 58, kick: 8, lag: 9 },
   voxel:   { dist: 7.6, up: 3.3, look: 1.0, fov: 62, kick: 14, lag: 6 },
+  print:   { dist: 7.2, up: 3.0, look: 1.4, fov: 56, kick: 14, lag: 5 },
+  clay:    { dist: 9.5, up: 5.2, look: 0.6, fov: 48, kick: 10, lag: 4.5, roll: 0.03 },
+  tape:    { dist: -0.3, up: 1.36, look: 1.1, fov: 64, kick: 8, lag: 16, roll: 0.03 },
+  heat:    { dist: 27, up: 23, look: 0, ahead: 17, fov: 46, kick: 5, lag: 1.6 },
   iso:     { ortho: 48, fov: 1, kick: 0, lag: 5, dist: 0, up: 0, look: 0 },
 };
 
@@ -345,14 +347,30 @@ const ASCII = `uniform sampler2D font; void main(){ vec2 cs=vec2(6.,10.), id=flo
   vec3 c=(texture2D(tDiffuse,uv+e).rgb+texture2D(tDiffuse,uv-e).rgb+texture2D(tDiffuse,uv+vec2(e.x,-e.y)).rgb+texture2D(tDiffuse,uv+vec2(-e.x,e.y)).rgb)*.25;
   float hi=max(c.r,max(c.g,c.b)), l=pow(hi,.8), sat=(hi-min(c.r,min(c.g,c.b)))/max(hi,.01), g=texture2D(font,vec2((floor(min(l,.999)*10.)+f.x)/10.,f.y)).r;
   vec3 ink=mix(vec3(.25,1.,.5),c/max(hi,.01),step(.45,sat)); gl_FragColor=vec4(ink*g*(.45+.75*l)+vec3(0.,.03,.015),1.); }`;
-const PENCIL = `uniform float t; float h(vec2 p){ return fract(sin(dot(p,vec2(12.9,78.2)))*43758.5); }
+const NOISE = `uniform float t; float h(vec2 p){ return fract(sin(dot(p,vec2(12.9,78.2)))*43758.5); }
   float n(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }
-  float L(vec2 u){ return dot(texture2D(tDiffuse,u).rgb,vec3(.3,.6,.1)); }
+  float L(vec2 u){ return dot(texture2D(tDiffuse,u).rgb,vec3(.3,.6,.1)); }`;
+const PENCIL = `${NOISE}
   void main(){ float s=res.y/720.; vec2 P=gl_FragCoord.xy/s, e=1.3*s/res, u=vUv+(vec2(n(P*.035+t),n(P*.035+9.+t))-.5)*3.*s/res;
     float gx=L(u+vec2(e.x,0.))-L(u-vec2(e.x,0.)), gy=L(u+vec2(0.,e.y))-L(u-vec2(0.,e.y)), edge=smoothstep(.035,.16,length(vec2(gx,gy)))*(.6+.5*n(P*.4));
     vec3 c=texture2D(tDiffuse,u).rgb; float l=dot(c,vec3(.3,.6,.1)), hi=max(c.r,max(c.g,c.b)), sat=(hi-min(c.r,min(c.g,c.b)))/max(hi,.01), g=n(P*.9);
     float a=abs(fract((P.x+P.y)*.11)-.5)*2., b=abs(fract((P.x-P.y)*.11)-.5)*2.; float hatch=smoothstep(.55,.95,a)*step(l,.62)*.45+smoothstep(.55,.95,b)*step(l,.36)*.45;
     vec3 paper=vec3(.96,.94,.89)-.05*g; vec3 col=mix(paper,c*(.85+.3*g),step(.5,sat)*.9); col*=1.-(hatch*(.6+.5*g)); col=mix(col,vec3(.13,.13,.17),min(edge,1.)); gl_FragColor=vec4(col,1.); }`;
+// Colour blocks printed slightly out of line with the key block, on paper that shows the grain of the wood.
+const PRINT = `${NOISE} void main(){ float s=res.y/720.; vec2 P=gl_FragCoord.xy/s, e=1.25*s/res, u=vUv+(vec2(n(P*.05),n(P*.05+7.))-.5)*1.6*s/res;
+    float gx=L(u+vec2(e.x,0.))-L(u-vec2(e.x,0.)), gy=L(u+vec2(0.,e.y))-L(u-vec2(0.,e.y)), edge=smoothstep(.05,.15,length(vec2(gx,gy)))*(.75+.4*n(P*.25));
+    vec3 c=texture2D(tDiffuse,vUv+vec2(1.8,-1.4)*s/res).rgb, paper=vec3(.945,.89,.765); float wood=n(vec2(P.x*.011+n(P*.012)*2.,P.y*.42)), speck=n(P*.8);
+    c=mix(c,paper,.1+.2*smoothstep(.45,.95,wood)+.12*step(.8,speck)); gl_FragColor=vec4(mix(c,vec3(.1,.13,.19),min(edge,1.)*.92),1.); }`;
+// A macro lens: only the strip around the car is in focus.
+const MACRO = `void main(){ float b=smoothstep(.06,.5,abs(vUv.y-.36))*3.2*res.y/720.; vec3 c=texture2D(tDiffuse,vUv).rgb*2.; for(int i=0;i<8;i++){ float a=float(i)*2.4, q=sqrt((float(i)+.5)/8.); c+=texture2D(tDiffuse,vUv+vec2(cos(a),sin(a))*q*b/res).rgb; }
+    vec2 d=vUv-.5; gl_FragColor=vec4(c/10.*(1.04-dot(d,d)*.45),1.); }`;
+// Tape keeps sharp brightness but smears colour sideways, and the head skips along the bottom edge.
+const TAPE = `${NOISE} void main(){ vec2 u=vUv; float y=floor(vUv.y*res.y), skip=step(vUv.y,.028+.01*h(vec2(t,2.))); u.x+=(h(vec2(y,t))-.5)*.0016+skip*(h(vec2(floor(y/2.),t+3.))-.35)*.07;
+    vec3 c=texture2D(tDiffuse,u).rgb*.5+.25*(texture2D(tDiffuse,u+vec2(1.6/res.x,0.)).rgb+texture2D(tDiffuse,u-vec2(1.6/res.x,0.)).rgb); float l=dot(c,vec3(.3,.59,.11)); vec3 w=vec3(0.); for(int i=0;i<8;i++) w+=texture2D(tDiffuse,u+vec2((float(i)-5.5)*2.6/res.x,0.)).rgb; w/=8.;
+    vec3 o=vec3(l)+(w-dot(w,vec3(.3,.59,.11)))*1.15; o+=max(l-.72,0.)*.5; o=o*.9+.055; o+=(h(gl_FragCoord.xy+t)-.5)*.07+skip*(h(vec2(floor(gl_FragCoord.x/5.),y+t))-.4)*.35; gl_FragColor=vec4(o*vec3(1.03,1.,.95),1.); }`;
+// White hot, with the dark ring a thermal sensor leaves around anything warm.
+const HEAT = `${NOISE} void main(){ vec2 e=1./vec2(640.,360.); float l=(L(vUv)*2.+L(vUv+vec2(e.x,0.))+L(vUv-vec2(e.x,0.))+L(vUv+vec2(0.,e.y))+L(vUv-vec2(0.,e.y)))/6., w=0.; for(int i=0;i<8;i++){ float a=float(i)*.785; w+=L(vUv+vec2(cos(a),sin(a))*e*6.); } w/=8.;
+    l+=(l-w)*.45; vec2 q=floor(vUv/e); l+=(h(q+t)-.5)*.055+(h(vec2(q.x,4.))-.5)*.022; vec2 d=vUv-.5; l*=1.04-dot(d,d)*.5; gl_FragColor=vec4(vec3(clamp(l,0.,1.))*vec3(.97,1.,.98),1.); }`;
 const NES = `void main(){ vec3 c=texture2D(tDiffuse,vUv).rgb; gl_FragColor=vec4(floor(c*5.+.5)/5.,1.); }`;
 
 // A plain world from one material factory. Styles built on it differ in colours, textures and post effect.
@@ -403,11 +421,11 @@ function voxelCar(name, paint) {
 const BUILD = {
   modern(S) {
     const { scene } = S;
-    const night = canvasTex(4, 256, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); [[0, '#03050e'], [0.3, '#0a1230'], [0.44, '#2a2352'], [0.5, '#5a3560'], [0.52, '#0a1024']].forEach(a => g.addColorStop(...a)); c.fillStyle = g; c.fillRect(0, 0, w, h); });
-    night.mapping = THREE.EquirectangularReflectionMapping; scene.background = night; scene.fog = new THREE.FogExp2('#161634', 0.0038);
+    const night = canvasTex(4, 256, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); [[0, '#05080c'], [0.3, '#0c141c'], [0.42, '#22262a'], [0.5, '#6a5232'], [0.52, '#0c0f12']].forEach(a => g.addColorStop(...a)); c.fillStyle = g; c.fillRect(0, 0, w, h); });
+    night.mapping = THREE.EquirectangularReflectionMapping; scene.background = night; scene.fog = new THREE.FogExp2('#231f1b', 0.0038);
     scene.environment = lib.sky.shanghai_bund; scene.environmentIntensity = 0.16; // the sky has hot spots that would white out the wet road
-    scene.add(new THREE.HemisphereLight('#3a55a8', '#201428', 0.7));
-    const moon = new THREE.DirectionalLight('#8fb0ff', 0.5); moon.position.set(-3, 6, 2); scene.add(moon);
+    scene.add(new THREE.HemisphereLight('#5a6b80', '#241d16', 0.75));
+    const moon = new THREE.DirectionalLight('#b8c8dc', 0.5); moon.position.set(-3, 6, 2); scene.add(moon);
     const T = lib.tex;
     mesh(scene, terrain(20), new THREE.MeshStandardMaterial({ color: '#10141c', roughness: 1 }));
     mesh(scene, ribbon(-HW, HW, 0.05, 6, 6), new THREE.MeshStandardMaterial({ map: T.Asphalt031_Color, normalMap: T.Asphalt031_NormalGL, normalScale: new THREE.Vector2(0.5, 0.5), roughnessMap: T.Asphalt031_Roughness, roughness: 0.6, metalness: 0.2, color: '#8790a0' }));
@@ -419,12 +437,14 @@ const BUILD = {
     const rail = new THREE.MeshStandardMaterial({ color: '#8d96a8', roughness: 0.35, metalness: 0.7, side: THREE.DoubleSide });
     for (const s of [-1, 1]) {
       mesh(scene, wall(s * (HW + 0.4), 0.55, 0.35), rail);
-      mesh(scene, wall(s * (HW + 0.38), 0.07, 0.95), new THREE.MeshBasicMaterial({ color: new THREE.Color(s > 0 ? '#ff2c7d' : '#15c8ff').multiplyScalar(1.6), side: THREE.DoubleSide }));
+      // Reflectors on the rail: red on the right, white on the left.
+      const dots = []; for (let d = 0; d < track.len; d += 12) { const q = track.place(d, s * (HW + 0.36)); dots.push(plain(new THREE.BoxGeometry(0.06, 0.16, 0.3), mat4(q.x, q.y + 0.72, q.z, q.th))); }
+      mesh(scene, mergeGeometries(dots), new THREE.MeshBasicMaterial({ color: new THREE.Color(s > 0 ? '#d8281c' : '#e8e4d8').multiplyScalar(1.1) }));
     }
     const kinds = ['002', '009', '017'];
     facades(kinds, 34).forEach((g, i) => { const f = `Facade${kinds[i]}_`; mesh(scene, g, new THREE.MeshStandardMaterial({ map: T[f + 'Color'], normalMap: T[f + 'NormalGL'], roughnessMap: T[f + 'Roughness'], emissiveMap: T[f + 'Emission'], emissive: '#ffffff', emissiveIntensity: [0.95, 0.6, 0.9][i], metalness: 0.4, color: '#aab4cc' })); });
-    // Shop fronts, vertical neon signs, and their smeared reflections on the wet road.
-    const neon = ['#ff2c7d', '#15c8ff', '#ffb31a', '#9a4dff', '#2cff9b', '#ff4b2b'], words = ['HOTEL', 'RAMEN', 'CLUB 9', 'ARCADE', '24 HRS', 'KARAOKE'], r = rng(9);
+    // Shop fronts, vertical light boxes, and their smeared reflections on the wet road.
+    const neon = ['#c8281e', '#efe8d6', '#e8a030', '#2a5f9e', '#2f8a56', '#d8d2c0'], words = ['HOTEL', 'TYRES', 'CAFE', 'PARKING', 'CHEMIST', 'LAUNDRY'], r = rng(9);
     const signs = neon.map(() => []), strips = neon.map(() => []), smears = neon.map(() => []);
     for (const b of layout.buildings) {
       const side = Math.sign(b.off), face = Math.abs(b.off) - b.d / 2; if (face > HW + 12) continue;
@@ -434,12 +454,12 @@ const BUILD = {
       const c = track.place(b.s, side * (HW - 2.5)); smears[i].push(plain(new THREE.PlaneGeometry(6, b.w * 1.4).rotateX(-Math.PI / 2), mat4(c.x, c.y + 0.08, c.z, c.th)));
     }
     neon.forEach((c, i) => {
-      const hot = new THREE.Color(c).multiplyScalar(1.7);
+      const hot = new THREE.Color(c).multiplyScalar(1.2);
       if (strips[i].length) mesh(scene, mergeGeometries(strips[i]), new THREE.MeshBasicMaterial({ color: hot }));
       if (smears[i].length) mesh(scene, mergeGeometries(smears[i]), new THREE.MeshBasicMaterial({ map: glow, color: new THREE.Color(c).multiplyScalar(0.3), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
       if (signs[i].length) mesh(scene, mergeGeometries(signs[i]), new THREE.MeshBasicMaterial({ color: '#ffffff', map: canvasTex(128, 448, (x, w, h) => {
-        x.fillStyle = '#0a0a14'; x.fillRect(0, 0, w, h); x.strokeStyle = x.fillStyle = c; x.lineWidth = 8; x.strokeRect(8, 8, w - 16, h - 16); x.font = '900 70px Impact, sans-serif'; x.textAlign = 'center';
-        [...words[i]].forEach((ch, j, a) => x.fillText(ch, w / 2, h / 2 + 22 + (j - (a.length - 1) / 2) * 64)); }) }));
+        x.fillStyle = '#1a1a1a'; x.fillRect(0, 0, w, h); x.fillStyle = c; x.fillRect(5, 5, w - 10, h - 10); x.fillStyle = inkOn(c); x.font = '700 62px "Sofia Sans Semi Condensed", sans-serif'; x.textAlign = 'center';
+        [...words[i]].forEach((ch, j, a) => x.fillText(ch, w / 2, h / 2 + 22 + (j - (a.length - 1) / 2) * 58)); }) }));
     });
     lampMeshes(scene, new THREE.MeshStandardMaterial({ color: '#30343c', metalness: 0.8, roughness: 0.4 }), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffd9a0').multiplyScalar(2) }), true, '#6b4d28');
     plantTrees(S, 'leafy', new THREE.MeshStandardMaterial({ color: '#2c4a33', side: THREE.DoubleSide, roughness: 0.8 }), new THREE.MeshStandardMaterial({ color: '#2a221c' }));
@@ -534,23 +554,23 @@ const BUILD = {
   },
 
   vector(S) {
-    const { scene } = S, black = new THREE.MeshBasicMaterial({ color: '#04010c', polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 });
-    scene.background = new THREE.Color('#04010c'); scene.fog = new THREE.Fog('#04010c', 60, 420);
+    const { scene } = S, black = new THREE.MeshBasicMaterial({ color: '#000000', polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 });
+    scene.background = new THREE.Color('#000000'); scene.fog = new THREE.Fog('#000000', 60, 420);
     const { x0, x1, z0, z1 } = track.bounds, grid = [], P = (x, z) => grid.push(x, height(x, z) - 0.1, z);
     for (let x = x0 - 300; x < x1 + 300; x += 20) for (let z = z0 - 300; z < z1 + 300; z += 20) { P(x, z); P(x + 20, z); P(x, z); P(x, z + 20); }
-    mesh(scene, terrain(20), black).position.y = -0.4; lineSet(scene, grid, '#2a1470');
+    mesh(scene, terrain(20), black).position.y = -0.4; lineSet(scene, grid, '#0c3a18');
     mesh(scene, ribbon(-HW - 0.5, HW + 0.5, 0.03), black);
     const rails = [], rungs = [], at = (l, s, off, up) => { const p = track.place(s, off); l.push(p.x, p.y + up, p.z); };
     for (let s = 0; s < track.len; s += 4) { for (const side of [-1, 1]) for (const up of [0.1, 0.9]) { at(rails, s, side * (HW + 0.4), up); at(rails, s + 4, side * (HW + 0.4), up); } if (s % 12 === 0) { at(rungs, s, -HW, 0.12); at(rungs, s, HW, 0.12); for (const side of [-1, 1]) { at(rails, s, side * (HW + 0.4), 0.1); at(rails, s, side * (HW + 0.4), 0.9); } } }
-    lineSet(scene, rails, '#ff3df2'); lineSet(scene, rungs, '#1a5aa8'); mesh(scene, dashes(0, 0.1, 4, 8, 0.14), new THREE.MeshBasicMaterial({ color: '#fff27a' }));
-    mesh(scene, facades([0], 0)[0], black); const cols = ['#19e3ff', '#7a5cff', '#ff3d8b'], sets = cols.map(() => []), unit = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)).attributes.position, v = new V();
+    lineSet(scene, rails, '#46d160'); lineSet(scene, rungs, '#1f6f34'); mesh(scene, dashes(0, 0.1, 4, 8, 0.14), new THREE.MeshBasicMaterial({ color: '#e8e8e0' }));
+    mesh(scene, facades([0], 0)[0], black); const cols = ['#dcdcd4', '#4a86d8', '#d8553a'], sets = cols.map(() => []), unit = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)).attributes.position, v = new V();
     for (const b of layout.buildings) { const m = bMat(b).multiply(mat4(0, 0, 0, Math.PI / 2, 1)), out = sets[Math.floor(b.v * 3)]; for (const y of [0, 0.33, 0.66]) for (let i = 0; i < unit.count; i++) { v.fromBufferAttribute(unit, i); if (y && v.y < 0.5) v.y = 1; v.set(v.x * b.w, (y ? v.y * y : v.y) * b.h, v.z * b.d).applyMatrix4(m); out.push(v.x, v.y, v.z); } }
     sets.forEach((p, i) => lineSet(scene, p, cols[i]));
-    const tree = new THREE.EdgesGeometry(new THREE.ConeGeometry(2, 5, 5).translate(0, 4, 0)).attributes.position, trees = []; for (const t of layout.trees) { const m = mat4(t.x, t.y, t.z, t.v * 6, t.size); for (let i = 0; i < tree.count; i++) { v.fromBufferAttribute(tree, i).applyMatrix4(m); trees.push(v.x, v.y, v.z); } } lineSet(scene, trees, '#2cff9b');
+    const tree = new THREE.EdgesGeometry(new THREE.ConeGeometry(2, 5, 5).translate(0, 4, 0)).attributes.position, trees = []; for (const t of layout.trees) { const m = mat4(t.x, t.y, t.z, t.v * 6, t.size); for (let i = 0; i < tree.count; i++) { v.fromBufferAttribute(tree, i).applyMatrix4(m); trees.push(v.x, v.y, v.z); } } lineSet(scene, trees, '#2a9a48');
     S.cars = roster(['low1', 'low3', 'low5', 'low1', 'low3']).map((n, i) => { const c = buildCar(n, () => black), line = new THREE.LineBasicMaterial({ color: PAINT[i] }); c.traverse(o => { if (o.isMesh) o.add(new THREE.LineSegments(edgesOf(o.geometry, 28), line)); }); return c; });
-    S.prop = k => { const c = buildCar(k, () => black); for (const p of lib.cars[k].body) c.userData.body.add(new THREE.LineSegments(edgesOf(p.geometry, k === 'tyres' ? 38 : 20), new THREE.LineBasicMaterial({ color: k === 'oil' ? '#7a5cff' : '#ffb31a' }))); return c; };
-    S.kit = { flame: '#19e3ff', tail: 0.28 }; S.smoke = smokePool(scene, '#ff3df2', 0.3, 16);
-    const bloom = new UnrealBloomPass(new THREE.Vector2(640, 360), 0.7, 0.4, 0.1); bloom.setSize = function (w, h) { UnrealBloomPass.prototype.setSize.call(this, w / 2, h / 2); }; S.passes = [bloom, new OutputPass()];
+    S.prop = k => { const c = buildCar(k, () => black); for (const p of lib.cars[k].body) c.userData.body.add(new THREE.LineSegments(edgesOf(p.geometry, k === 'tyres' ? 38 : 20), new THREE.LineBasicMaterial({ color: k === 'oil' ? '#d8553a' : '#ffb31a' }))); return c; };
+    S.kit = { flame: '#ffffff', tail: 0.28 }; S.smoke = smokePool(scene, '#dcdcd4', 0.3, 16);
+    const bloom = new UnrealBloomPass(new THREE.Vector2(640, 360), 0.35, 0.3, 0.1); bloom.setSize = function (w, h) { UnrealBloomPass.prototype.setSize.call(this, w / 2, h / 2); }; S.passes = [bloom, new OutputPass()];
   },
 
   sketch(S) {
@@ -577,6 +597,65 @@ const BUILD = {
       fronts: [['#a5583f', '#9fd8ff'], ['#c8b27a', '#9fd8ff'], ['#8d8d92', '#ffe08a'], ['#7a5a36', '#9fd8ff']].map(([w, g]) => ({ map: windowTex(w, g, '#4a3a2a', 16) })), pole: '#6b4d2c', lamp: '#ffe9a0', tree: 'block', leaf: '#3f8a34', trunk: '#6b4d2c' });
     const q = rng(21), { x0, x1, z0, z1 } = track.bounds; mesh(scene, mergeGeometries(Array.from({ length: 70 }, () => plain(new THREE.BoxGeometry(30 + q() * 50, 6, 20 + q() * 40).translate(x0 - 200 + q() * (x1 - x0 + 400), 105, z0 - 200 + q() * (z1 - z0 + 400))))), new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.85, fog: false }));
     S.cars = roster(['low1', 'low3', 'low5', 'low1', 'low3']).map((n, i) => voxelCar(n, PAINT[i])); S.prop = k => voxelCar(k, '#fff'); S.kit = { flame: '#ffb030', tail: 0.4, roll: 0.05 }; S.smoke = smokePool(scene, '#e8e0d0', 0.8); S.passes = [new OutputPass()];
+  },
+
+  print(S) {
+    const { scene } = S, flat = o => new THREE.MeshToonMaterial({ gradientMap: ramp, ...o }), ramp = new THREE.DataTexture(new Uint8Array([165, 255]), 2, 1, THREE.RedFormat); ramp.needsUpdate = true;
+    // The sky is one brushed gradient: deep blue at the top edge, bare paper, a warm band at the horizon.
+    scene.background = canvasTex(8, 512, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); [[0, '#1f4a6e'], [0.1, '#3f6f8c'], [0.24, '#d9d3b4'], [0.4, '#efdfb8'], [0.56, '#e2a583'], [1, '#e2a583']].forEach(a => g.addColorStop(...a)); c.fillStyle = g; c.fillRect(0, 0, w, h); });
+    scene.fog = new THREE.Fog('#dfc29c', 130, 620); scene.add(new THREE.HemisphereLight('#ffffff', '#d8c8a8', 1.7)); const sun = new THREE.DirectionalLight('#fff3dc', 1.6); sun.position.set(4, 5, -2); scene.add(sun);
+    const wallTex = (plaster, wood, shutter) => canvasTex(128, 128, c => { c.fillStyle = plaster; c.fillRect(0, 0, 128, 128); c.fillStyle = wood; c.fillRect(0, 0, 128, 10); c.fillRect(0, 60, 128, 7); c.fillRect(0, 0, 7, 128); c.fillRect(62, 0, 6, 128); for (const [x, y] of [[14, 18], [76, 76]]) { c.fillStyle = shutter; c.fillRect(x, y, 42, 34); c.fillStyle = wood; for (let i = 0; i < 6; i++) c.fillRect(x + i * 8, y, 2.5, 34); } });
+    world(S, flat, { land: '#8f9a63', road: '#a39d8e', walk: '#d8c69a', wall: '#2f5a78', wallH: 0.75, line: '#f1e6c9', tile: 13, cap: 34, fronts: [['#e9dbb6', '#4a3a30', '#f6ecd0'], ['#c9a25a', '#3d3028', '#efdfb8'], ['#7f9aa0', '#26394a', '#e9dbb6'], ['#b9583e', '#3a2a26', '#efdfb8']].map(a => ({ map: wallTex(...a) })), pole: '#3d3028', lamp: '#f6ecd0', tree: 'cone', leaf: '#3f6349', trunk: '#4a3a30' });
+    // The mountain never gets closer, as in the prints.
+    const hill = (w, h, cols) => { const pts = Array.from({ length: 13 }, (_, i) => new THREE.Vector2(w * (0.07 + 0.93 * (i / 12) ** 1.7), h * (1 - i / 12))), g = new THREE.LatheGeometry(pts, 40), p = g.attributes.position, col = [], q = new THREE.Color(); for (let i = 0; i < p.count; i++) { const a = Math.atan2(p.getZ(i), p.getX(i)); q.set(p.getY(i) > h * (0.66 + 0.09 * Math.sin(a * 9) + 0.04 * Math.sin(a * 23)) ? cols[0] : cols[1]); col.push(q.r, q.g, q.b); } g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); return g; };
+    S.follow = new THREE.Group(); const m = new THREE.Mesh(hill(420, 215, ['#f4ead2', '#50748c']), new THREE.MeshBasicMaterial({ vertexColors: true, fog: false, side: THREE.DoubleSide })); m.position.set(330, -12, 640); S.follow.add(m); scene.add(S.follow);
+    S.cars = roster(['low1', 'low3', 'low5', 'low1', 'low3']).map((n, i) => buildCar(n, (m, paint) => flat({ color: paint ? new THREE.Color(PAINT[i]).lerp(new THREE.Color('#a08a60'), 0.18) : m.color, map: m.map })));
+    S.mat = flat; S.kit = { flame: '#e2703a', tail: 0.18, roll: 0.06 }; S.smoke = smokePool(scene, '#f4ead2', 0.9, 20); S.passes = [new OutputPass(), S.fx = post(PRINT, { t: { value: 0 } })];
+  },
+
+  clay(S) {
+    const { scene } = S; scene.background = canvasTex(8, 256, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#7fa9b8'); g.addColorStop(0.6, '#d5e0d6'); c.fillStyle = g; c.fillRect(0, 0, w, h); }); scene.fog = new THREE.Fog('#d0dcd2', 110, 460);
+    scene.add(new THREE.HemisphereLight('#fff6e6', '#8a7a68', 1.5)); S.sun = new THREE.DirectionalLight('#ffe6c0', 3); scene.add(S.sun);
+    // Thumb prints: patches of curved ridges pressed in at random.
+    const q = rng(31), prints = canvasTex(256, 256, c => { c.fillStyle = '#808080'; c.fillRect(0, 0, 256, 256); for (let i = 0; i < 34; i++) { const x = q() * 256, y = q() * 256, a = q() * 6, w = 14 + q() * 16; for (const [ox, oy] of [[0, 0], [256, 0], [-256, 0], [0, 256], [0, -256]]) { c.save(); c.translate(x + ox, y + oy); c.rotate(a); c.beginPath(); c.ellipse(0, 0, w, w * 1.4, 0, 0, 7); c.fillStyle = '#6c6c6c'; c.fill(); c.clip(); for (let k = 0; k < 16; k++) { c.strokeStyle = k % 2 ? '#8e8e8e' : '#5c5c5c'; c.lineWidth = 1.6; c.beginPath(); c.ellipse(0, w * 0.5, k * 2.6, k * 3.4, 0, 0, 7); c.stroke(); } c.restore(); } } }); prints.colorSpace = THREE.NoColorSpace;
+    S.boil = { value: 0 };
+    // lump moves the surface a little, and differently every few frames: the model was touched between two pictures.
+    const clay = (o, lump = 0, rep = 1) => { const map = prints.clone(); map.repeat.set(rep, rep); const m = new THREE.MeshPhongMaterial({ shininess: 14, specular: '#3a342c', bumpMap: map, bumpScale: 1.6, ...o }); if (lump) { m.onBeforeCompile = s => { s.uniforms.boil = S.boil; s.vertexShader = 'uniform float boil;\n' + s.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+      { vec3 b = position * 2.1 + boil * 1.7; transformed += ${lump.toFixed(3)} * vec3(sin(b.y * 1.3 + b.z), sin(b.x + b.z * 1.7), sin(b.x * 1.4 + b.y)); }`); }; m.customProgramCacheKey = () => 'clay' + lump; } return m; };
+    const faint = canvasTex(256, 256, c => { c.fillStyle = '#808080'; c.fillRect(0, 0, 256, 256); c.globalAlpha = 0.3; c.drawImage(prints.image, 0, 0); }); faint.colorSpace = THREE.NoColorSpace;
+    // Big flat areas take the prints as shading, which costs far less than relief.
+    const pressed = (color, rep = 1) => { const map = faint.clone(); map.repeat.set(rep, rep); return new THREE.MeshLambertMaterial({ map, color: new THREE.Color(color).multiplyScalar(2) }); };
+    const land = mesh(scene, terrain(26), pressed('#7a9a4e', 130)), road = mesh(scene, ribbon(-HW, HW, 0.06), pressed('#5d5a58')), w1 = mesh(scene, ribbon(-HW - 7, -HW - 0.4, 0.2), pressed('#d9b98a')), w2 = mesh(scene, ribbon(HW + 0.4, HW + 7, 0.2), pressed('#d9b98a')); [land, road, w1, w2].forEach(m => { m.receiveShadow = true; });
+    for (const x of [-4, 0, 4]) mesh(scene, dashes(x, 0.2, 3.4, 7, 0.13), clay({ color: '#f0e6d0' }));
+    for (const s of [-1, 1]) { const c = new THREE.CatmullRomCurve3(track.pts.filter((_, i) => i % 2 === 0).map((_, i) => { const p = track.place(i * 8, s * (HW + 0.5)); return new V(p.x, p.y + 0.36, p.z); }), true); c.arcLengthDivisions = track.n * 3; mesh(scene, new THREE.TubeGeometry(c, track.n, 0.42, 7, true), clay({ color: s > 0 ? '#c8452f' : '#e9dcc0' })); }
+    const cols = ['#c8653f', '#e0b04a', '#5f8f9a', '#d9c7a4', '#a85a6a'], walls = cols.map(() => []), roofs = [], panes = [];
+    for (const b of layout.buildings) { const h = Math.min(b.h, 34) * 0.8, m = bMat(b).multiply(mat4(0, 0, 0, Math.PI / 2)); walls[Math.floor(b.v * 5)].push(plain(new RoundedBoxGeometry(b.w, h, b.d, 2, 1.6).translate(0, h / 2, 0), m)); roofs.push(plain(new RoundedBoxGeometry(b.w * 1.08, 1.6, b.d * 1.08, 2, 0.75).translate(0, h, 0), m));
+      const side = b.off > 0 ? 1 : -1, nx = Math.max(2, Math.round(b.w / 6)), ny = Math.max(1, Math.round(h / 6.5)); if (Math.abs(b.off) < 32) for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) panes.push(plain(new THREE.SphereGeometry(1, 8, 5).scale(1.15 + q() * 0.25, 1.4 + q() * 0.3, 0.3).translate((i + 0.5 - nx / 2) * b.w / nx, (j + 0.62) * h / ny, side * b.d / 2), m)); }
+    [...walls.map((g, i) => [g, cols[i]]), [roofs, '#6a4636'], [panes, '#f2e3bd']].forEach(([g, color]) => { const o = mesh(scene, merge(g), clay({ color }, 0, 1)); o.castShadow = g !== panes; o.receiveShadow = true; });
+    lampMeshes(scene, clay({ color: '#5a4a40' }), new THREE.MeshBasicMaterial({ color: '#fff0c0' }), false); plantTrees(S, 'ball', clay({ color: '#4f8a48' }, 0.07), clay({ color: '#7a5236' }));
+    S.cars = roster(['low1', 'low3', 'low5', 'low1', 'low3']).map((n, i) => { const c = buildCar(n, (m, paint) => clay({ color: paint ? PAINT[i] : m.color, map: m.map, bumpScale: 0.8 }, 0.016)); c.traverse(o => { if (o.isMesh) o.castShadow = true; }); return c; });
+    S.mat = o => clay(o, 0.02); S.kit = { flame: '#ffd070', tail: 0.2, roll: 0.09 }; S.smoke = smokePool(scene, '#f4ecdc', 0.9, 24); S.passes = [new OutputPass(), S.fx = post(MACRO)];
+  },
+
+  tape(S) {
+    const { scene } = S, L = o => new THREE.MeshLambertMaterial(o), t = lib.tex; scene.background = canvasTex(8, 256, (c, w, h) => { const g = c.createLinearGradient(0, 0, 0, h); g.addColorStop(0, '#8fb0cf'); g.addColorStop(0.55, '#eef0ea'); c.fillStyle = g; c.fillRect(0, 0, w, h); }); scene.fog = new THREE.Fog('#dfe3de', 90, 520);
+    scene.add(new THREE.HemisphereLight('#f2f6ff', '#8a8468', 2.3)); const sun = new THREE.DirectionalLight('#fff2d8', 2.4); sun.position.set(4, 6, -3); scene.add(sun);
+    world(S, L, { land: '#7f8c4e', road: '#b9b6b0', roadMap: t.Asphalt031_Color, walk: '#d6d0c2', walkMap: t.Concrete034_Color, wall: '#a9adb0', wallH: 0.8, line: '#f4f2ea', tile: 20, fronts: ['Facade018A_Color', 'Facade020A_Color', 'Facade006_Color'].map(k => ({ map: t[k] })), pole: '#7a7d80', lamp: '#e8e8e0', tree: 'leafy', leaf: '#5c7a36', trunk: '#5a4632' });
+    S.cars = roster(['low3', 'low1', 'low5', 'low3', 'low1']).map((n, i) => buildCar(n, (m, paint) => new THREE.MeshPhongMaterial({ color: paint ? PAINT[i] : m.color, map: m.map || null, shininess: 60, specular: '#888880' })));
+    // Filmed through the windscreen: only the bonnet of your own car is in the picture.
+    S.cars[0].userData.body.visible = false; const paint = new THREE.MeshPhongMaterial({ color: PAINT[0], shininess: 80, specular: '#99968c', envMap: lib.sky.qwantani_dusk_2, reflectivity: 0.16 }), dark = L({ color: '#1b1c1e' });
+    for (const [w, h, d, x, y, z, m] of [[1.74, 0.34, 1.75, 0, 0.62, 1.4, paint], [0.62, 0.12, 1.5, 0, 0.79, 1.42, paint], [1.7, 0.12, 0.3, 0, 0.8, 0.58, dark]]) S.cars[0].add(new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 4, Math.min(h, 0.3) / 2.1).translate(x, y, z), m));
+    S.mat = L; S.kit = { flame: '#ffb060', tail: 0.35 }; S.smoke = smokePool(scene, '#f0ece2', 0.45, 20); S.passes = [new OutputPass(), S.fx = post(TAPE, { t: { value: 0 } })]; S.size = [640, 480];
+  },
+
+  heat(S) {
+    // Colour is temperature: engines and lamps white, asphalt still warm, trees and water cold.
+    const { scene } = S, L = o => new THREE.MeshLambertMaterial(o), T = (a, b) => L({ color: a, emissive: b }); scene.background = new THREE.Color('#0a0a0a'); scene.fog = new THREE.Fog('#141414', 80, 420);
+    scene.add(new THREE.HemisphereLight('#ffffff', '#909090', 1.6)); const sun = new THREE.DirectionalLight('#ffffff', 0.7); sun.position.set(-3, 5, 2); scene.add(sun);
+    world(S, L, { land: '#3a3a3a', road: '#686868', roadMap: speckle('#ffffff', '#e4e4e4', 12, 64), walk: '#4a4a4a', wall: '#2c2c2c', line: '#8c8c8c', tile: 14, cap: 26, fronts: ['#4e4e4e', '#3c3c3c', '#5a5a5a'].map(c => ({ map: windowTex(c, '#b4b4b4', c) })), pole: '#6a6a6a', lamp: '#ffffff', tree: 'leafy', leaf: '#1d1d1d', trunk: '#444' });
+    S.cars = roster(['low1', 'low3', 'low5', 'low1', 'low3']).map((n, i) => buildCar(n, (m, paint) => paint ? T('#b4b4b4', i ? '#3a3a3a' : '#6a6a6a') : /glass|window/i.test(m.name) ? T('#181818', '#000') : T('#dcdcdc', '#6a6a6a')));
+    const box = canvasTex(64, 64, c => { c.strokeStyle = '#fff'; c.lineWidth = 3; for (const [x, y] of [[4, 4], [60, 4], [60, 60], [4, 60]]) { const a = x < 30 ? 14 : -14, b = y < 30 ? 14 : -14; c.beginPath(); c.moveTo(x + a, y); c.lineTo(x, y); c.lineTo(x, y + b); c.stroke(); } }), mark = new THREE.Sprite(new THREE.SpriteMaterial({ map: box, depthTest: false, transparent: true, fog: false })); mark.scale.setScalar(7.5); mark.position.y = 0.8; S.cars[0].add(mark);
+    S.mat = o => o.color.getHexString() === '0c0d13' ? T('#000000', '#000') : T('#f4f4f4', '#707070'); S.kit = { flame: '#ffffff', tail: 0.5 }; S.smoke = smokePool(scene, '#ffffff', 0.35, 20); S.passes = [new OutputPass(), S.fx = post(HEAT, { t: { value: 0 } })];
   },
 
   iso(S) {
@@ -619,7 +698,7 @@ export function createStyle(renderer, name) {
     const p = race.player, me = track.place(p.d, p.x), dir = me.th - p.phi * 0.8 - p.psi * 0.2;
     yaw = yaw === null ? dir : yaw + wrapPi(dir - yaw) * ease(dt, cfg.lag);
     if (S.culls && (culled === null || Math.abs(culled - p.d) > 25)) { culled = p.d; S.culls.forEach(f => f(me.x, me.z)); }
-    race.cars.forEach((c, i) => kits[i](c, dt, t, p)); gate(race, t); obstacles(race, p); S.smoke(p, dt);
+    race.cars.forEach((c, i) => kits[i](c, dt, t, p)); gate(race); obstacles(race, p); S.smoke(p, dt);
     const fx = Math.sin(yaw), fz = Math.cos(yaw), k = clamp(p.v / 84, 0, 1.2);
     fov += (cfg.fov + cfg.kick * k * k * 0.7 + (p.boosting ? cfg.kick * 0.4 : 0) - fov) * ease(dt, 4); cam.fov = fov; cam.updateProjectionMatrix();
     if (cfg.ortho) {
@@ -628,7 +707,7 @@ export function createStyle(renderer, name) {
     }
     const cx = me.x - fx * cfg.dist, cz = me.z - fz * cfg.dist, j = n => (Math.sin(t * 37 + n * 2.1) + Math.sin(t * 61 + n * 4.7)) * 0.25 * shake;
     cam.position.set(cx + j(1), Math.max(me.y + cfg.up, height(cx, cz) + cfg.up * 0.8) + j(2), cz + j(3));
-    const a = name === 'lowpoly' ? 7 : 5; cam.lookAt(me.x + fx * a, me.y + cfg.look, me.z + fz * a);
+    const a = cfg.ahead ?? (name === 'lowpoly' ? 7 : 5); cam.lookAt(me.x + fx * a, me.y + cfg.look, me.z + fz * a);
     roll += ((cfg.roll || 0.02) * p.steer * k - roll) * ease(dt, 5); cam.rotateZ(-roll);
     if (S.sun) { S.sun.position.set(me.x + 45, me.y + 90, me.z - 50); S.sun.target.position.set(me.x + fx * 25, me.y, me.z + fz * 25); }
     if (S.headlight) {
@@ -638,6 +717,7 @@ export function createStyle(renderer, name) {
       const a = S.rain.geometry.attributes.position, sx = fx * p.v * 0.02, sz = fz * p.v * 0.02;
       S.drops.forEach((d, i) => { d[1] -= dt * 26; if (d[1] < -1) d[1] += 14; a.setXYZ(i * 2, me.x + d[0], me.y + d[1], me.z + d[2]); a.setXYZ(i * 2 + 1, me.x + d[0] - sx * 0.4, me.y + d[1] + 0.55, me.z + d[2] - sz * 0.4); }); a.needsUpdate = true;
     }
+    S.follow?.position.set(me.x, 0, me.z); if (S.boil) S.boil.value = Math.floor(t * 7) % 5;
     if (S.fx) S.fx.uniforms.k.value = p.boosting ? 1.8 : k * k * 0.45;
     if (S.fx?.uniforms.t) S.fx.uniforms.t.value = Math.floor(t * 8) * 7.3;
     if (S.after) S.after.uniforms.damp.value = p.boosting ? 0.75 : 0.35;
