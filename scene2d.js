@@ -1,9 +1,10 @@
 // The 2D styles, drawn on a small canvas. Sprites are baked from the same 3D models at load time.
 import * as THREE from 'three';
-import { track, layout, height, HW, STEP, clamp, mod, rng, wrapPi, gateAt, nextModeOf } from './sim.js';
+import { track, layout, height, HW, STEP, clamp, ease, mod, reachOf, rng, wrapPi, gateAt, nextModeOf } from './sim.js';
 import { lib, buildCar, makeBaker, roster, treeGeometry } from './scene3d.js';
 import { MODES } from './modes.js';
 import { PAINT } from './cars.js';
+import { KINDS } from './obstacles.js';
 
 const canvas = (w, h, draw) => { const c = Object.assign(document.createElement('canvas'), { width: w, height: h }); draw?.(c.getContext('2d'), w, h); return c; };
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -27,8 +28,19 @@ function lampModel(side) {
     new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.3, 0.6).translate(side * 2.5, 8.3, 0), new THREE.MeshBasicMaterial({ color: '#fff2b0' })));
   return g;
 }
+// Width and height in metres of the picture each obstacle is baked into.
+const SHOT = { cone: [0.9, 1.1], drum: [1.1, 1.3], crate: [1.7, 1.6], tyres: [2, 1.4], barrier: [2.5, 1.2], sign: [1.5, 3] };
+const bakeObstacles = (ppm, o) => Object.fromEntries(Object.entries(SHOT).map(([k, [w, h]]) => [k, bake(buildCar(k, m => flat({ color: m.color, flatShading: false })), { w: Math.ceil(w * ppm), h: Math.ceil((o.top ? w : h) * ppm), metres: w, pitch: 0.2, ...o })]));
+// Draws one with its foot at x, y; k is pixels per metre. Knocked ones tumble.
+function stamp(c, imgs, o, x, y, k) {
+  const img = imgs[o.kind], w = SHOT[o.kind][0] * k, h = w * img.height / img.width; if (w < 1.5) return; y -= o.y * k;
+  if (!o.hit) { c.drawImage(img, Math.round(x - w / 2), Math.round(y - h), Math.round(w), Math.round(h)); return; }
+  c.save(); c.translate(Math.round(x), Math.round(y - h / 2)); c.rotate(Math.round(o.tilt * 4) / 4); c.drawImage(img, -w / 2, -h / 2, w, h); c.restore();
+}
+const nearby = (race, back, ahead) => race.obstacles.filter(o => { const g = reachOf(o, race.player.d); return g > -back && g < ahead; });
+
 function bakeWorld(bake, o) {
-  const sprites = {};
+  const sprites = { obstacles: bakeObstacles(o.tw / 3.4, { levels: o.levels, outline: o.outline, tint: o.tint }) };
   'ABCDEFGH'.split('').forEach((k, i) => {
     const { geometry, material } = lib.city[k]; geometry.computeBoundingBox(); const s = geometry.boundingBox.getSize(new THREE.Vector3());
     for (const side of [-1, 1]) sprites[`b${i}${side}`] = bake(single(geometry, flat({ map: material.map })), { w: o.bw, h: Math.round(o.bw * 1.15 * s.y / (s.x * 1.35)), metres: s.x * 1.4, yaw: side > 0 ? 0.55 + Math.PI : -0.55 + Math.PI, pitch: 0.12, levels: o.levels, outline: o.outline, tint: o.tint });
@@ -114,7 +126,7 @@ function chase(L) {
     const c = own || out;
     const p = race.player, cd = p.d - L.back, cam = track.at(cd), a = track.at(cd + 3), th = a.th, cx = p.x * 0.8;
     const eye = track.place(cd, cx), ex = eye.x, ez = eye.z, eyeY = eye.y + L.camUp, sin = Math.sin(th), cos = Math.cos(th);
-    const slope = (track.place(cd + 40).y - track.place(cd).y) / 40, hor = Math.round(H * L.horizon + slope * f * 0.7 + (Math.random() - 0.5) * shake * 14);
+    const slope = (track.place(cd + 40).y - track.place(cd).y) / 40, hor = Math.round(H * L.horizon + slope * f * 0.7 + Math.sin(t * 40) * shake * 7);
     // World to screen. Screen right is the track's right.
     const project = (x, y, z) => { const dx = x - ex, dz = z - ez, depth = Math.max(dx * sin + dz * cos, 0.1), side = -dx * cos + dz * sin, k = f / depth; return { X: W / 2 + side * k, Y: hor + (eyeY - y) * k, k, depth }; };
     c.imageSmoothingEnabled = false; L.sky(c, W, Math.max(hor, 0) + 2, th);
@@ -122,6 +134,7 @@ function chase(L) {
     const first = Math.floor(cd / STEP) + 1;
     for (let i = 0; i <= SEGS; i++) { const q = track.place((first + i) * STEP); Object.assign(P[i], project(q.x, q.y, q.z)); }
     const cars = new Map(); for (const car of race.cars) { const i = Math.floor(car.d / STEP) - first; if (i >= 0 && i < SEGS) (cars.get(i) || cars.set(i, []).get(i)).push(car); }
+    const things = new Map(), oil = []; for (const o of nearby(race, 6, VIEW - 8)) { if (o.kind === 'oil') { oil.push(o); continue; } const i = Math.floor(mod(o.s - first * STEP, track.len) / STEP); if (i < SEGS) (things.get(i) || things.set(i, []).get(i)).push(o); }
     const gateSeg = gateAt(race) === null ? -1 : Math.floor(gateAt(race) / STEP) - first;
 
     for (let i = SEGS - 1; i >= 0; i--) {
@@ -134,6 +147,7 @@ function chase(L) {
         bar(-HW - 8, HW + 8, L.walk[wide]); bar(-HW - 0.9, HW + 0.9, L.kerb[band]); bar(-HW, HW, L.road[wide]);
         if (id < 1) bar(-HW, HW, '#ffffff');
         if (id % 3 === 0) for (const x of [-4, 0, 4]) bar(x - 0.14, x + 0.14, L.line);
+        for (const o of oil) { const v = (mod((first + i + 1 - u) * STEP - o.s + 50, track.len) - 50) / KINDS.oil.l; if (Math.abs(v) < 1) { const r = KINDS.oil.r * Math.sqrt(1 - v * v); bar(o.x - r, o.x + r, L.oil || '#15121f'); if (v > 0.2 && v < 0.55) bar(o.x - r * 0.6, o.x - r * 0.1, L.shine || '#5b5a86'); } }
         if (L.neo) { const s = (L.sunX - W / 2) * 0.6 + W / 2, wob = Math.sin(y * 1.7 + t * 5) * 3, w = 16 + (y - hor) * 0.12; c.fillStyle = 'rgba(255,170,100,.2)'; const l = Math.max(s - w + wob, X - HW * k), r = Math.min(s + w + wob, X + HW * k); if (r > l) c.fillRect(Math.round(l), y, Math.round(r - l), 1); }
       }
       if (haze > 0 && y1 > y0) { c.fillStyle = `rgba(255,150,100,${haze})`; c.fillRect(0, y0, W, y1 - y0); }
@@ -145,6 +159,7 @@ function chase(L) {
         c.globalAlpha = L.neo ? 1 - haze * 0.5 : 1; c.drawImage(img, Math.round(X - w / 2), Math.round(n.Y - h), Math.round(w), Math.round(h) + 1); c.globalAlpha = 1;
         if (L.neo && o.kind.startsWith('lamp')) { const g = 5.5 * n.k, lx = X - Math.sign(o.off) * 2.5 * n.k; c.globalCompositeOperation = 'lighter'; c.drawImage(L.halo, lx - g / 2, n.Y - h * 0.9 - g / 2, g, g); c.globalAlpha = 0.35; c.drawImage(L.halo, lx - g * 0.7, n.Y - g * 0.12, g * 1.4, g * 0.3); c.globalAlpha = 1; c.globalCompositeOperation = 'source-over'; }
       }
+      for (const o of things.get(i) || []) { const q = track.place(o.s, o.x), a = project(q.x, q.y, q.z); if (a.depth > 2) stamp(c, L.sprites.obstacles, o, a.X, a.Y, a.k); }
       if (i === gateSeg) gate2D(c, n, nextModeOf(race), t, W);
       for (const car of cars.get(i) || []) if (car !== p) drawCar(car);
     }
@@ -153,7 +168,7 @@ function chase(L) {
     function drawCar(car, me) {
       const w = track.place(car.d, car.x), s = project(w.x, w.y, w.z); if (s.depth < 2) return;
       let view = (th - (w.th - car.psi)) + Math.atan2(s.X - W / 2, f) * -1;
-      if (me) { turnSmooth += (car.steer * 0.34 + car.psi * 0.7 - turnSmooth) * Math.min(1, dt * 10); view = turnSmooth; }
+      if (me) { turnSmooth += (car.steer * 0.34 + car.psi * 0.7 - turnSmooth) * ease(dt, 10); view = turnSmooth; }
       const fr = L.cars[car.id], i = clamp(Math.round((view / L.spread + 1) / 2 * (L.frames - 1)), 0, L.frames - 1), img = fr[i];
       const ww = Math.round(5 * s.k * 0.92), hh = Math.round(ww * img.height / img.width), x = Math.round(s.X - ww / 2), bounce = car.v > 5 && Math.sin(t * 38 + car.id) > 0.6 ? 1 : 0, y = Math.round(s.Y - hh + 0.32 * s.k) + bounce;
       c.fillStyle = 'rgba(10,6,24,.5)'; c.beginPath(); c.ellipse(s.X, s.Y - 1, ww * 0.42, Math.max(1, ww * 0.055), 0, 0, 7); c.fill();
@@ -198,13 +213,15 @@ function mode7() {
   const props = [...layout.buildings.filter(b => Math.abs(b.off) < 32).map(b => ({ x: b.x, z: b.z, img: sprites['b' + Math.floor(b.v * 8) + Math.sign(b.off)], size: b.w * 1.2 })), ...layout.trees.map(t => ({ x: t.x, z: t.z, img: sprites.tree, size: 7 * t.size }))];
   let yaw = null; const puffs = [];
   return { W, H, enter() { yaw = null; puffs.length = 0; }, render(c, race, dt, t, shake) {
-    const p = race.player, me = track.place(p.d, p.x), dir = me.th - p.phi * 0.8 - p.psi * 0.2; yaw = yaw === null ? dir : yaw + wrapPi(dir - yaw) * Math.min(1, dt * 6);
-    const s = Math.sin(yaw), k = Math.cos(yaw), ex = me.x - s * BACK, ez = me.z - k * BACK, wob = (Math.random() - 0.5) * shake * 10;
+    const p = race.player, me = track.place(p.d, p.x), dir = me.th - p.phi * 0.8 - p.psi * 0.2; yaw = yaw === null ? dir : yaw + wrapPi(dir - yaw) * ease(dt, 6);
+    const s = Math.sin(yaw), k = Math.cos(yaw), ex = me.x - s * BACK, ez = me.z - k * BACK, wob = Math.sin(t * 40) * shake * 5;
     c.imageSmoothingEnabled = false; c.fillStyle = '#58a8f8'; c.fillRect(0, 0, W, HOR); c.fillStyle = '#a8d8f8'; c.fillRect(0, HOR - 34, W, 34); wrapDraw(c, hills, yaw * 512 / 6.2832 * 2, HOR - 30, W);
     for (let y = 0, i = 0; y < H - HOR; y++) { const depth = f * UP / (y + 1 + wob * 0.1), side = depth / f; let wx = (ex + s * depth + k * side * W / 2 - ox) * M, wz = (ez + k * depth - s * side * W / 2 - oz) * M; const sx = -k * side * M, sz = s * side * M; for (let x = 0; x < W; x++, i++, wx += sx, wz += sz) out[i] = wx >= 0 && wz >= 0 && wx < mw && wz < mh ? floor[(wz | 0) * mw + (wx | 0)] : GRASS; }
     c.putImageData(im, 0, HOR);
     const project = (x, z) => { const dx = x - ex, dz = z - ez, depth = dx * s + dz * k, q = f / depth; return { X: W / 2 + (-dx * k + dz * s) * q, Y: HOR + UP * q, k: q, depth }; }, list = [];
     for (const o of props) { const a = project(o.x, o.z); if (a.depth > 4 && a.depth < 230) list.push([a, () => { const w = o.size * a.k, h = w * o.img.height / o.img.width; if (a.X + w / 2 > 0 && a.X - w / 2 < W) c.drawImage(o.img, Math.round(a.X - w / 2), Math.round(a.Y - h), Math.round(w), Math.round(h)); }]); }
+    for (const o of nearby(race, 5, 200)) { const q = track.place(o.s, o.x), a = project(q.x, q.z); if (a.depth < 4) continue;
+      if (o.kind === 'oil') { c.fillStyle = '#15121f'; c.beginPath(); c.ellipse(a.X, a.Y, KINDS.oil.r * a.k, UP * f * KINDS.oil.l / a.depth ** 2, 0, 0, 7); c.fill(); } else list.push([a, () => stamp(c, sprites.obstacles, o, a.X, a.Y, a.k)]); }
     if (gateAt(race) !== null) { const q = track.place(gateAt(race)), a = project(q.x, q.z); if (a.depth > 4) list.push([a, () => gate2D(c, a, nextModeOf(race), t, W)]); }
     for (const car of race.cars) { const q = track.place(car.d, car.x), a = project(q.x, q.z); if (a.depth > 3 && a.depth < 230) list.push([a, () => {
       const view = wrapPi(yaw - (q.th - car.psi) - Math.atan2(a.X - W / 2, f)) + (car === p ? car.steer * 0.25 : 0), img = cars[car.id][clamp(Math.round((wrapPi(view) / Math.PI + 1) / 2 * (FR - 1)), 0, FR - 1)], w = Math.round(5 * a.k), h = Math.round(w * img.height / img.width);
@@ -219,20 +236,26 @@ function mode7() {
 function topdown() {
   const W = 480, H = 270, Z = 3.1;
   const cars = roster(['low1', 'low5', 'low3', 'low4', 'low3']).map((n, i) => once(`top ${n} ${PAINT[i]}`, () => bake(paintCar(n, i), { w: 28, h: 28, metres: 5, top: true, levels: 9, outline: [14, 12, 24] })));
+  const tops = once('top obstacles', () => bakeObstacles(6, { top: true, levels: 9, outline: [14, 12, 24] }));
   const trees = [0, 1].map(k => canvas(26, 26, c => { const r = rng(3 + k); for (let i = 0; i < 46; i++) { const a = r() * 6.3, d = r() * 9; c.fillStyle = ['#1f6b34', '#2f8a3f', '#48a94c', '#6cc85a'][Math.min(3, Math.floor(i / 12))]; c.beginPath(); c.arc(13 + Math.cos(a) * d - i / 23, 13 + Math.sin(a) * d - i / 23, 3.4, 0, 7); c.fill(); } }));
   const grass = canvas(64, 64, c => { const r = rng(6); c.fillStyle = '#4f8f3e'; c.fillRect(0, 0, 64, 64); for (let i = 0; i < 260; i++) { c.fillStyle = r() < 0.5 ? '#5a9d47' : '#468238'; c.fillRect(Math.floor(r() * 64), Math.floor(r() * 64), 2, 1); } });
   const paintRoad = roadPainter(), skids = [], roofs = ['#b85c4a', '#8c93a6', '#c9a66b', '#6d8f9c', '#a77fa3', '#d0cfc4'];
   let cam = null, pattern;
   return { W, H, enter() { cam = null; skids.length = 0; }, render(c, race, dt, t, shake) {
     const p = race.player, ahead = track.place(p.d + 6 + p.v * 0.32, p.x * 0.5), want = { x: ahead.x, z: ahead.z };
-    cam = cam ? { x: lerp(cam.x, want.x, Math.min(1, dt * 5)), z: lerp(cam.z, want.z, Math.min(1, dt * 5)) } : want;
-    const ox = cam.x + (Math.random() - 0.5) * shake * 2, oz = cam.z + (Math.random() - 0.5) * shake * 2, sx = x => (x - ox) * Z + W / 2, sy = z => (z - oz) * Z + H / 2, seen = (o, m) => Math.abs(o.x - ox) < W / 2 / Z + m && Math.abs(o.z - oz) < H / 2 / Z + m;
+    cam = cam ? { x: lerp(cam.x, want.x, ease(dt, 5)), z: lerp(cam.z, want.z, ease(dt, 5)) } : want;
+    const ox = cam.x + Math.sin(t * 40) * shake, oz = cam.z + Math.sin(t * 33 + 1) * shake, sx = x => (x - ox) * Z + W / 2, sy = z => (z - oz) * Z + H / 2, seen = (o, m) => Math.abs(o.x - ox) < W / 2 / Z + m && Math.abs(o.z - oz) < H / 2 / Z + m;
     c.imageSmoothingEnabled = false; pattern ??= c.createPattern(grass, 'repeat');
     c.save(); c.translate(W / 2 - ox * Z, H / 2 - oz * Z); c.fillStyle = pattern; c.fillRect(ox * Z - W / 2, oz * Z - H / 2, W, H); c.scale(Z, Z); c.lineJoin = 'round';
     paintRoad(c);
     if (p.drifting || p.braking) for (const d of [-0.7, 0.7]) { const q = track.place(p.d - 1.4, p.x + d); skids.push(q); if (skids.length > 500) skids.shift(); }
     c.fillStyle = 'rgba(20,20,26,.55)'; for (const q of skids) c.fillRect(q.x - 0.25, q.z - 0.25, 0.6, 0.6);
     const st = track.place(0); c.save(); c.translate(st.x, st.z); c.rotate(-st.th); for (let i = 0; i < 16; i++) for (let j = 0; j < 3; j++) { c.fillStyle = (i + j) % 2 ? '#fff' : '#111'; c.fillRect(-HW + i, j, 1, 1); } c.restore(); c.restore();
+
+    for (const o of nearby(race, 90, 130)) { const q = track.place(o.s, o.x), x = Math.round(sx(q.x)), y = Math.round(sy(q.z)); if (!seen(q, 4)) continue;
+      if (o.kind === 'oil') { c.fillStyle = '#17151f'; c.beginPath(); c.ellipse(x, y, KINDS.oil.r * Z, KINDS.oil.l * Z, -q.th, 0, 7); c.fill(); c.fillStyle = '#5b5a86'; c.fillRect(x - 3, y - 3, 3, 1); continue; }
+      if (o.kind === 'sign') { c.save(); c.translate(x, y); c.fillStyle = '#d3261c'; c.beginPath(); c.moveTo(0, -7); c.lineTo(7, 5); c.lineTo(-7, 5); c.fill(); c.fillStyle = '#fff'; c.fillRect(-1, -3, 2, 4); c.fillRect(-1, 2, 2, 2); c.restore(); continue; }
+      const w = SHOT[o.kind][0] * 1.25 * Z * (1 + o.y * 0.12); c.save(); c.translate(x, y); c.fillStyle = 'rgba(0,0,0,.35)'; c.fillRect(-w * 0.3 + 2 + o.y * 3, -w * 0.3 + 2 + o.y * 3, w * 0.6, w * 0.6); c.rotate(Math.PI - q.th - o.turn + o.tilt); c.drawImage(tops[o.kind], -w / 2, -w / 2, w, w); c.restore(); }
 
     if (gateAt(race) !== null) { const g = track.place(gateAt(race)), m = MODES[nextModeOf(race)]; if (seen(g, 20)) {
       c.save(); c.translate(sx(g.x), sy(g.z)); c.rotate(-g.th); c.globalCompositeOperation = 'lighter'; for (let i = 0; i < 6; i++) { c.fillStyle = m.color; c.globalAlpha = 0.75 - i * 0.12; c.fillRect(-(HW + 1) * Z, Math.round(mod(i * 4 - t * 14, 24)) - 12, (HW + 1) * 2 * Z, 3); } c.restore();

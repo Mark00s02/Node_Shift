@@ -1,6 +1,7 @@
 // The race itself. No rendering in here: every visual style draws this same state.
 import { CatmullRomCurve3, Vector3 } from 'three';
 import { MAPS } from './maps.js';
+import { KINDS, SCENES } from './obstacles.js';
 
 export const HW = 8, LAPS = 3, STEP = 4, CARS = 6, NODES = 4;
 const SCALE = 1.35;
@@ -8,6 +9,8 @@ let hills = 1;
 
 export const height = (x, z) => hills * (8 * Math.sin(x / 200) * Math.cos(z / 240) + 4 * Math.sin((x + z) / 150));
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+// Share of the remaining distance to cover this frame. Looks the same at any frame rate.
+export const ease = (dt, rate) => 1 - Math.exp(-dt * rate);
 export const mod = (a, n) => ((a % n) + n) % n;
 export const wrapPi = a => mod(a + Math.PI, 2 * Math.PI) - Math.PI;
 export function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
@@ -67,17 +70,64 @@ export let track, layout, map;
 export function setMap(i) { map = MAPS[i]; hills = map.hills; track = buildTrack(map.points); layout = buildLayout(map, 77 + i); }
 setMap(0);
 
+// Scenes stand well apart, on straight enough road, and never near the start line or a node.
+function placeObstacles(nodes) {
+  const out = [], bag = []; let s = 230;
+  while (s < track.len - 160) {
+    if (!bag.length) bag.push(...Object.keys(SCENES).map(k => [Math.random(), k]).sort((a, b) => a[0] - b[0]).map(a => a[1]));
+    const scene = SCENES[bag[0]], span = scene.at(-1)[1]; let ok = s + span < track.len - 120;
+    for (const n of nodes) { const g = mod(n - s, track.len); if (g < span + 90 || g > track.len - 90) ok = false; }
+    for (let m = -20; m <= span; m += 10) if (Math.abs(track.at(s + m).k) > 0.012) ok = false;
+    if (!ok) { s += 25; bag.push(bag.shift()); continue; }
+    const side = Math.random() < 0.5 ? -1 : 1; bag.shift();
+    for (const [kind, ds, x] of [['sign', -110, HW + 1.6], ...scene]) { const home = { s: s + ds, x: x * side, y: 0, tilt: 0, roll: 0, hit: false, moving: false }; out.push({ kind, turn: kind === 'crate' ? Math.random() * 1.5 : (Math.random() - 0.5) * 0.12, home, ...home }); }
+    s += span + 230 + Math.random() * 190;
+  }
+  return out;
+}
+export const resetObstacles = r => r.obstacles.forEach(o => Object.assign(o, o.home));
+// Metres from a car to an obstacle ahead of it. Slightly negative just after passing it.
+export const reachOf = (o, d) => mod(o.s - d + 60, track.len) - 60;
+
+// A hit obstacle flies ahead of the car and comes down behind the rail, so the wreckage never blocks the road.
+function knock(o, c) {
+  const up = 4.5 + Math.random() * 3, air = up / 4.9, side = Math.sign(o.x - c.x) || 1;
+  Object.assign(o, { hit: true, moving: true, vy: up, vs: c.v * (0.5 + Math.random() * 0.3), vx: (side * (HW + 2.2 + Math.random() * 3) - o.x) / air, spin: (Math.random() < 0.5 ? -1 : 1) * (4 + Math.random() * 7) });
+}
+function fly(o, dt) {
+  o.s = mod(o.s + o.vs * dt, track.len); o.x += o.vx * dt; o.y += o.vy * dt; o.vy -= 9.8 * dt; o.tilt += o.spin * dt; o.roll += o.spin * 0.4 * dt; if (o.y > 0) return;
+  o.y = 0; o.vs *= 0.35; o.vx *= 0.15; o.spin *= 0.4; o.vy *= -0.35; if (o.vy > 0.8) return;
+  o.moving = false; o.tilt = Math.PI / 2 * Math.round(o.tilt / Math.PI * 2); o.roll = 0;
+}
+function stepObstacles(race, dt, hit) {
+  for (const o of race.obstacles) {
+    if (o.moving) fly(o, dt); if (o.hit || o.kind === 'sign') continue; const K = KINDS[o.kind];
+    for (const c of race.cars) {
+      if (Math.abs(reachOf(o, c.d)) > K.l + 2.1 || Math.abs(o.x - c.x) > K.r + 0.9) continue;
+      if (o.kind === 'oil') { if (c.v < 12) continue; if (c.slick <= 0) { c.spin = Math.sign(c.psi + c.steer * 0.2) || 1; if (c === race.player) hit(3, 'oil'); } c.slick = 0.7; continue; }
+      knock(o, c); c.v *= K.keep; if (c === race.player) hit(K.thump, o.kind); break;
+    }
+  }
+}
+// The free line closest to where a driver wants to be.
+export function freeLine(race, c, want) {
+  const look = 30 + c.v * 1.4, near = race.obstacles.filter(o => !o.hit && o.kind !== 'sign' && Math.abs(reachOf(o, c.d) - look / 2) < look / 2 + 3); if (!near.length) return want;
+  let best = want, low = Infinity;
+  for (const x of [want, -6.4, -4.8, -3.2, -1.6, 0, 1.6, 3.2, 4.8, 6.4]) { let cost = Math.abs(x - want) * 0.3 + Math.abs(x - c.x) * 0.6; for (const o of near) if (Math.abs(x - o.x) < KINDS[o.kind].r + 1.5) cost += 12 + 90 * (1 - Math.max(0, reachOf(o, c.d)) / look); if (cost < low) { low = cost; best = x; } }
+  return best;
+}
+
 const STOCK = { top: 1, accel: 1, turn: 1, nitro: 1 };
 // order: the starting style plus one per node. spec: the player's car.
 export function newRace(order, spec = STOCK) {
   const cars = Array.from({ length: CARS }, (_, i) => ({
     id: i, d: -8 - (i ? i - 1 : CARS - 1) * 9, x: i % 2 ? 3.2 : -3.2, v: 0,
     psi: 0, phi: 0, steer: 0, nitro: 0.5, boosting: false, drifting: false, braking: false,
-    lane: i % 2 ? 3.2 : -3.2, skill: 0.91 + i * 0.014, finish: 0,
+    slick: 0, spin: 1, lane: i % 2 ? 3.2 : -3.2, skill: 0.91 + i * 0.014, finish: 0,
   }));
   // Four nodes per race, one somewhere in each quarter, so they never bunch up or land on the start line.
   const total = LAPS * track.len, nodes = Array.from({ length: NODES }, (_, i) => total * (0.06 + 0.225 * (i + Math.random() * 0.7)));
-  return { cars, player: cars[0], time: 0, count: 3.5, order, spec, nodes, shifts: 0, nextNode: 0, done: false };
+  return { cars, obstacles: placeObstacles(nodes), player: cars[0], time: 0, count: 3.5, order, spec, nodes, shifts: 0, nextNode: 0, done: false };
 }
 export const modeOf = r => r.order[r.shifts];
 export const nextModeOf = r => r.order[r.shifts + 1];
@@ -91,6 +141,7 @@ const VMAX = 84, LAT = 40;
 
 function stepPlayer(c, input, dt, hd, hit, spec) {
   const { k } = track.at(c.d);
+  c.slick = Math.max(0, c.slick - dt); const grip = c.slick > 0 ? 0.12 : 1; if (c.slick > 0) c.psi += c.spin * 1.5 * dt;
   c.steer += (input.steer - c.steer) * Math.min(1, dt * 9);
   c.boosting = input.nitro && c.nitro > 0 && input.gas > 0;
   c.nitro = clamp(c.nitro + (c.boosting ? -0.28 / spec.nitro : 0.035) * dt, 0, 1);
@@ -109,7 +160,7 @@ function stepPlayer(c, input, dt, hd, hit, spec) {
   const yaw = c.steer * Math.min(1.5, c.v / 9, LAT * spec.turn / Math.max(c.v, 1)) * (c.drifting ? 1.7 : 1);
   const bend = k * ds * (1 - hd.assist);        // how much of the corner the player must steer himself
   c.psi += yaw * dt + bend;
-  c.phi += bend + (c.psi - c.phi) * Math.min(1, dt * (c.drifting ? 1.8 : hd.grip));
+  c.phi += bend + (c.psi - c.phi) * Math.min(1, dt * (c.drifting ? 1.8 : hd.grip) * grip);
   const settle = Math.exp(-dt * (1 + hd.assist * 5) * (1 - Math.min(1, Math.abs(c.steer) * 0.8)));
   c.psi *= settle; c.phi *= settle;
   c.psi = clamp(c.psi, -1.1, 1.1); c.phi = clamp(c.phi, -0.8, 0.8);
@@ -139,7 +190,7 @@ function stepRival(c, race, dt) {
   }
   if (Math.random() < dt * 0.12) c.lane = (Math.random() * 2 - 1) * (HW - 2.5);
   c.lane = clamp(c.lane, -HW + 2, HW - 2);
-  const vx = clamp((c.lane - c.x) * 0.9, -5, 5);
+  const line = freeLine(race, c, c.lane), dodge = line !== c.lane, vx = clamp((line - c.x) * (dodge ? 1.8 : 0.9), dodge ? -8 : -5, dodge ? 8 : 5); c.slick = Math.max(0, c.slick - dt);
   c.x += vx * dt * Math.min(1, c.v / 15);
   c.psi = c.phi = Math.atan2(vx, Math.max(c.v, 12));
   c.d += c.v / (1 + c.x * track.at(c.d).k) * dt;
@@ -152,6 +203,8 @@ export function stepRace(race, input, dt, hd) {
   race.time += dt;
   const p = race.player, lap0 = Math.floor(p.d / track.len), T = dt * hd.pace;
   for (const c of race.cars) c === p ? stepPlayer(c, input, T, hd, power => ev.push({ hit: power }), race.spec) : stepRival(c, race, T);
+
+  stepObstacles(race, T, (power, what) => ev.push({ hit: power, what }));
 
   for (let i = 0; i < race.cars.length; i++) for (let j = i + 1; j < race.cars.length; j++) {
     const a = race.cars[i], b = race.cars[j], dd = b.d - a.d, dx = b.x - a.x;
@@ -176,6 +229,6 @@ export function stepRace(race, input, dt, hd) {
 export function autopilot(race) {
   const c = race.player, k = Math.max(...[15, 45, 80].map(m => Math.abs(track.at(c.d + m).k)));
   const vmax = Math.sqrt(LAT * 0.9 / Math.max(k, 1e-4)), here = track.at(c.d + c.v * 0.12).k;
-  const steer = clamp(-c.x * 0.05 - c.psi * 3 - here * c.v / Math.min(1.5, LAT / Math.max(c.v, 1)), -1, 1);
+  const line = freeLine(race, c, 0), steer = clamp((line - c.x) * (line ? 0.09 : 0.05) - c.psi * 3 - here * c.v / Math.min(1.5, LAT / Math.max(c.v, 1)), -1, 1);
   return { steer, gas: c.v < vmax ? 1 : 0, brake: c.v > vmax + 4 ? 1 : 0, nitro: k < 0.002 && c.nitro > 0.4, drift: false };
 }

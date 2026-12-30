@@ -1,12 +1,13 @@
 import * as THREE from 'three';
-import { track, map, setMap, newRace, stepRace, autopilot, modeOf, nextModeOf, nodeGap, standings, clamp, CARS as GRID, LAPS, NODES } from './sim.js';
+import { track, map, setMap, newRace, stepRace, autopilot, modeOf, nextModeOf, nodeGap, standings, resetObstacles, clamp, CARS as GRID, LAPS, NODES } from './sim.js';
 import { MODES } from './modes.js';
 import { MAPS } from './maps.js';
-import { CARS, PAINT, garage, choose } from './cars.js';
+import { CARS, COLORS, PAINT, garage, choose } from './cars.js';
 import { loadAll, createStyle, createShowroom } from './scene3d.js';
 import { create2D } from './scene2d.js';
 
 const $ = id => document.getElementById(id), frame = $('frame'), gl = $('gl'), px = $('px'), snap = $('snap'), hud = $('hud');
+const title = s => s.toLowerCase().replace(/(^|\s)[a-z]/g, c => c.toUpperCase()).replace('Gt', 'GT');
 const NAMES = ['YOU', 'VEGA', 'KURO', 'MOSS', 'JINX', 'FROST'], pen = px.getContext('2d');
 const forced = new URLSearchParams(location.search).get('mode');
 let renderer, showroom, race, styles = {}, state = 'loading', current = null, shake = 0, slow = 0, snapT = 0, slowFrames = 0, last = 0, clock = 0;
@@ -122,6 +123,7 @@ const fmt = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}`
 let B, mapLine;
 function drawMap() {
   const { x0, x1, z0, z1 } = track.bounds, k = 136 / Math.max(x1 - x0, z1 - z0); B = p => [12 + (p.x - x0) * k, 12 + (p.z - z0) * k];
+  const line = 'M' + track.pts.map(p => p.x.toFixed(0) + ' ' + p.z.toFixed(0)).join('L') + 'Z'; $('route').setAttribute('viewBox', `${x0} ${z0} ${x1 - x0} ${z1 - z0}`); $('route').querySelectorAll('path').forEach(e => e.setAttribute('d', line)); $('route').removeAttribute('hidden');
   mapLine = new Path2D(); track.pts.forEach((p, i) => i ? mapLine.lineTo(...B(p)) : mapLine.moveTo(...B(p))); mapLine.closePath();
 }
 function drawHud() {
@@ -157,31 +159,32 @@ async function start() {
   if (state === 'loading') return; show('loading'); snapT = 0; shake = 0;
   const circuit = fromBag('map', MAPS.map((_, i) => i), 1)[0], names = Object.keys(MODES);
   const order = fromBag('style', names, NODES + 1); if (MODES[forced]) order.splice(0, order.length, forced, ...order.filter(m => m !== forced)); order.length = NODES + 1;
-  setMap(circuit); drawMap(); $('loadtext').innerHTML = `<b>${map.name}</b><br>${LAPS} laps, ${NODES} nodes`; $('bar').style.setProperty('--v', 0); await breathe();
+  setMap(circuit); drawMap(); $('circuit').textContent = title(map.name); $('loadtext').textContent = `${LAPS} laps, ${NODES} nodes. Watch for the warning signs.`; $('route').style.setProperty('--v', 0); await breathe();
   try {
     Object.values(styles).forEach(S => S.dispose?.()); styles = {}; race = newRace(order, CARS[garage.car]);
     for (const [i, m] of order.entries()) {
       if (MODES[m].flat) styles[m] = create2D(renderer, m); else { styles[m] = createStyle(renderer, m); current = m; layoutFrame(); calibrate(styles[m]); }
-      $('bar').style.setProperty('--v', (i + 1) / order.length); await breathe();
+      $('route').style.setProperty('--v', (i + 1) / order.length); await breathe();
     }
-    setMode(modeOf(race)); show('race'); toast(map.name);
+    setMode(modeOf(race)); show('race');
   } catch (e) { fail(e); }
 }
-function restart() { const { order, nodes, spec } = race; race = newRace(order, spec); race.nodes = nodes; shake = snapT = 0; setMode(modeOf(race)); show('race'); }
+function restart() { const { order, nodes, spec, obstacles } = race; race = newRace(order, spec); race.nodes = nodes; race.obstacles = obstacles; resetObstacles(race); shake = snapT = 0; setMode(modeOf(race)); show('race'); }
 function pause(on) { show(on ? 'paused' : 'race'); }
 function menu() { show('menu'); current = null; snapT = 0; snap.hidden = px.hidden = true; gl.hidden = false; document.body.dataset.mode = 'modern'; layoutFrame(); pick(0, 0); music('menu'); }
 function pick(car, color) {
-  choose(garage.car + car, garage.color + color); const c = CARS[garage.car]; $('carname').textContent = c.name; document.body.style.setProperty('--c', PAINT[0]);
+  choose(garage.car + car, garage.color + color); const c = CARS[garage.car]; $('carname').textContent = title(c.name); [...$('paints').children].forEach((b, i) => b.setAttribute('aria-pressed', i === garage.color)); document.body.style.setProperty('--c', PAINT[0]);
   for (const k of ['top', 'accel', 'turn', 'nitro']) $('s-' + k).style.setProperty('--v', clamp((c[k] - (k === 'top' ? 0.9 : 0.7)) / (k === 'top' ? 0.17 : 0.7), 0.08, 1));
   try { localStorage.garage = JSON.stringify(garage); } catch { /* private window: the choice just is not remembered */ }
 }
 function finish() {
-  show('done'); const s = standings(race), place = s.indexOf(race.player) + 1; $('result').textContent = place === 1 ? 'YOU WIN' : `FINISHED ${place}${['', 'ST', 'ND', 'RD'][place] || 'TH'}`;
-  $('table').innerHTML = s.map((c, i) => `<tr class="${c.id ? '' : 'me'}"><td>${i + 1}</td><td><span style="background:${PAINT[c.id]}"></span>${NAMES[c.id]}</td><td>${c.finish ? fmt(c.finish) : '+' + Math.max(1, Math.round(race.player.d - c.d)) + ' m'}</td></tr>`).join('');
+  show('done'); const s = standings(race), place = s.indexOf(race.player) + 1; $('result').textContent = place === 1 ? 'You won' : `You finished ${place}${['', 'st', 'nd', 'rd'][place] || 'th'}`;
+  $('table').innerHTML = s.map((c, i) => `<tr class="${c.id ? '' : 'me'}"><td>${i + 1}</td><td><span style="background:${PAINT[c.id]}"></span>${title(NAMES[c.id])}</td><td>${c.finish ? fmt(c.finish) : '+' + Math.max(1, Math.round(race.player.d - c.d)) + ' m'}</td></tr>`).join('');
 }
 $('go').onclick = start; $('again').onclick = start; $('resume').onclick = () => pause(false); $('restart').onclick = restart;
 document.querySelectorAll('.garage').forEach(b => { b.onclick = menu; });
-$('prev').onclick = () => pick(-1, 0); $('nextcar').onclick = () => pick(1, 0); $('paint').onclick = () => pick(0, 1);
+$('prev').onclick = () => pick(-1, 0); $('nextcar').onclick = () => pick(1, 0);
+$('paints').append(...COLORS.map(([name, c], i) => { const b = document.createElement('button'); b.style.setProperty('--p', c); b.ariaLabel = name; b.onclick = () => pick(0, i - garage.color); return b; }));
 
 function tick(dt) {
   const n0 = Math.ceil(race.count), human = state === 'race' && !race.done;
@@ -192,7 +195,7 @@ function tick(dt) {
     else if (e === 'go' && human) { flash('GO!'); snd?.tone('square', 880, 880, 0.5, 0.1); }
     else if (e === 'lap' && human) flash(Math.floor(race.player.d / track.len) + 1 === LAPS ? 'FINAL LAP' : `LAP ${Math.floor(race.player.d / track.len) + 1}`);
     else if (e === 'finish') finish();
-    else if (e.hit && state === 'race') { shake = Math.min(0.9, shake + e.hit * 0.03); snd?.hit(e.hit); rumble(e.hit); }
+    else if (e.hit && state === 'race') { shake = Math.min(0.9, shake + e.hit * 0.03); e.what === 'oil' ? snd?.tone('sawtooth', 700, 420, 0.35, 0.05) : snd?.hit(e.hit); rumble(e.hit); }
   }
   if (human && race.count > 0 && Math.ceil(race.count) !== n0 && Math.ceil(race.count) <= 3) { flash(Math.ceil(race.count)); snd?.tone('square', 440, 440, 0.2, 0.1); }
   shake *= Math.exp(-dt * 6);
@@ -209,8 +212,8 @@ function loop(now) {
 function fail(e) { console.error(e); show('loading'); $('loadtext').textContent = 'Could not start: ' + e.message; }
 try {
   renderer = new THREE.WebGLRenderer({ canvas: gl, alpha: true, antialias: false, powerPreference: 'high-performance' }); renderer.shadowMap.enabled = true;
-  await Promise.all(['900 20px Orbitron', '400 20px Orbitron', '20px "Press Start 2P"', '20px Bangers'].map(f => document.fonts.load(f)));
-  await loadAll(p => { $('bar').style.setProperty('--v', p); }); showroom = createShowroom(renderer);
+  await Promise.all(['italic 900 20px "Sofia Sans Extra Condensed"', '500 20px "Sofia Sans Semi Condensed"', '400 20px Orbitron', '20px "Press Start 2P"', '20px Bangers'].map(f => document.fonts.load(f)));
+  await loadAll(p => { $('loadtext').textContent = `Loading cars and circuits, ${Math.round(p * 100)}%`; }); showroom = createShowroom(renderer);
   try { const g = JSON.parse(localStorage.garage); if (CARS[g.car] && Number.isInteger(g.color)) choose(g.car, g.color); } catch { /* first visit */ }
   menu(); requestAnimationFrame(loop);
   window.game = { get race() { return race; }, get mode() { return current; }, get state() { return state; }, get styles() { return styles; }, get song() { return song; }, tracks, start, renderer, garage };
