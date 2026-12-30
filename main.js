@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { track, map, setMap, newRace, stepRace, autopilot, modeOf, nextModeOf, nodeGap, standings, resetObstacles, clamp, LAPS, NODES } from './sim.js';
-import { MODES } from './modes.js';
+import { MODES, inkOn } from './modes.js';
 import { MAPS } from './maps.js';
 import { CARS, COLORS, PAINT, garage, choose, setLineup } from './cars.js';
 import * as online from './net.js';
@@ -127,15 +127,21 @@ const fmt = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}`
 let B, mapLine;
 function drawMap() {
   const { x0, x1, z0, z1 } = track.bounds, k = 136 / Math.max(x1 - x0, z1 - z0); B = p => [12 + (p.x - x0) * k, 12 + (p.z - z0) * k];
-  const line = 'M' + track.pts.map(p => p.x.toFixed(0) + ' ' + p.z.toFixed(0)).join('L') + 'Z'; $('route').setAttribute('viewBox', `${x0} ${z0} ${x1 - x0} ${z1 - z0}`); $('route').querySelectorAll('path').forEach(e => e.setAttribute('d', line)); $('route').removeAttribute('hidden');
+  const line = 'M' + track.pts.map(p => p.x.toFixed(0) + ' ' + p.z.toFixed(0)).join('L') + 'Z'; $('route').setAttribute('viewBox', `${x0} ${z0} ${x1 - x0} ${z1 - z0}`); $('route').querySelectorAll('path').forEach(e => e.setAttribute('d', line)); const o = track.pts[0], u = Math.max(x1 - x0, z1 - z0) / 75;
+  $('flag').setAttribute('transform', `translate(${o.x} ${o.z}) rotate(${-track.at(0).th * 180 / Math.PI}) scale(${u})`); $('route').removeAttribute('hidden');
   mapLine = new Path2D(); track.pts.forEach((p, i) => i ? mapLine.lineTo(...B(p)) : mapLine.moveTo(...B(p))); mapLine.closePath();
+}
+// The finish: a chequered bar across the road, wide enough to show behind the cars.
+function markFinish() {
+  const [x, y] = B(track.pts[0]); dot.save(); dot.translate(x, y); dot.rotate(-track.at(0).th); dot.fillStyle = '#000'; dot.fillRect(-13, -5, 26, 10);
+  for (let i = 0; i < 6; i++) for (let j = 0; j < 2; j++) { dot.fillStyle = (i + j) % 2 ? '#17171a' : '#fff'; dot.fillRect(-12 + i * 4, -4 + j * 4, 4, 4); } dot.restore();
 }
 function drawHud() {
   const p = race.player, { g, rev } = gearOf(p.v), rank = standings(race).indexOf(p) + 1, next = MODES[nextModeOf(race)], gap = nodeGap(race);
   $('pos').innerHTML = `${rank}<small>/${race.cars.length}</small>`; $('lap').textContent = `LAP ${clamp(Math.floor(p.d / track.len) + 1, 1, LAPS)}/${LAPS}`; $('time').textContent = fmt(race.time);
   $('speed').textContent = Math.round(p.v * 3.6); $('gear').textContent = p.v < 1 ? 'N' : g; $('rev').style.setProperty('--v', rev); $('nos').style.setProperty('--v', p.nitro); $('nos').classList.toggle('on', p.boosting);
-  $('next').innerHTML = next ? `NODE ${race.nextNode + 1}/${NODES} <b style="color:${next.color}">${next.name}</b> ${Math.max(0, Math.round(gap))} m` : 'LAST STYLE: RACE TO THE FINISH'; $('lines').hidden = !(p.boosting && current === 'cel');
-  dot.clearRect(0, 0, 160, 160); dot.lineJoin = 'round'; dot.lineWidth = 7; dot.strokeStyle = '#000a'; dot.stroke(mapLine); dot.lineWidth = 3; dot.strokeStyle = '#fff'; dot.stroke(mapLine);
+  $('next').innerHTML = next ? `Node ${race.nextNode + 1}/${NODES} <b style="background:${next.color};color:${inkOn(next.color)}">${next.name}</b> ${Math.max(0, Math.round(gap))} m` : `<b class="flag">FINISH</b> ${Math.max(0, Math.round(LAPS * track.len - p.d))} m`; $('lines').hidden = !(p.boosting && current === 'cel');
+  dot.clearRect(0, 0, 160, 160); dot.lineJoin = 'round'; dot.lineWidth = 7; dot.strokeStyle = '#000a'; dot.stroke(mapLine); dot.lineWidth = 3; dot.strokeStyle = '#fff'; dot.stroke(mapLine); markFinish();
   const mark = (s, c, r) => { const [x, y] = B(track.place(s)); dot.fillStyle = c; dot.beginPath(); dot.arc(x, y, r, 0, 7); dot.fill(); };
   if (gap < Infinity) mark(p.d + gap, next.color, 6); [...race.cars].reverse().forEach(c => mark(c.d, PAINT[c.id], c.id ? 4 : 6));
 }
@@ -269,7 +275,7 @@ function loop(now) {
 function fail(e) { console.error(e); show('loading'); $('loadtext').textContent = 'Could not start: ' + e.message; }
 try {
   renderer = new THREE.WebGLRenderer({ canvas: gl, alpha: true, antialias: false, powerPreference: 'high-performance' }); renderer.shadowMap.enabled = true;
-  await Promise.all(['italic 900 20px "Sofia Sans Extra Condensed"', '500 20px "Sofia Sans Semi Condensed"', '400 20px Orbitron', '20px "Press Start 2P"', '20px Bangers'].map(f => document.fonts.load(f)));
+  await Promise.all(['italic 900 20px "Sofia Sans Extra Condensed"', '500 20px "Sofia Sans Semi Condensed"', '20px "Press Start 2P"', '20px Bangers'].map(f => document.fonts.load(f)));
   await loadAll(p => { $('loadtext').textContent = `Loading cars and circuits, ${Math.round(p * 100)}%`; }); showroom = createShowroom(renderer);
   try { const g = JSON.parse(localStorage.garage); if (CARS[g.car] && Number.isInteger(g.color)) choose(g.car, g.color); } catch { /* first visit */ }
   menu(); requestAnimationFrame(loop);

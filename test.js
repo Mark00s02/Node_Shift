@@ -15,7 +15,7 @@ for (const [i, m] of MAPS.entries()) {
 
   // Three races per circuit, together covering every style and every car.
   for (let g = 0; g < 3; g++) {
-    const order = Array.from({ length: NODES + 1 }, (_, j) => all[(g * 5 + j) % all.length]), spec = CARS[(i + g) % CARS.length];
+    const order = Array.from({ length: NODES + 1 }, (_, j) => all[((i * 3 + g) * 5 + j) % all.length]), spec = CARS[(i + g) % CARS.length];
     const race = newRace(order, spec); let t = 0, shifts = 0, laps = 0;
     assert.equal(race.nodes.length, 4);
     race.nodes.forEach((n, j) => assert(n > 200 && n < LAPS * track.len - 200 && (!j || n - race.nodes[j - 1] > 600), 'nodes bunched up'));
@@ -56,7 +56,8 @@ console.log('ok');
   // Grid: host 2, guest 4, the rest are rivals driven by the host.
   const H = newRace(order, CARS[0], { places: [2, 4, 0, 1, 3, 5], humans: [true, true, false, false, false, false], host: true }), G = newRace(order, CARS[2], { places: [4, 2, 0, 1, 3, 5], humans: [true, true, false, false, false, false], host: false });
   G.nodes = [...H.nodes]; G.obstacles = structuredClone(H.obstacles); const post = [], later = (at, f) => post.push([at, f]); let t = 0, n = 0, worst = 0, shiftsG = 0;
-  while ((!H.done || !G.done) && t < 600) {
+  // One second more after the finish, as on the results screen, so the last reports arrive.
+  let after = 0; while ((!H.done || !G.done || after++ < 60) && t < 600) {
     stepRace(H, autopilot(H), 1 / 60, MODES[modeOf(H)]); if (stepRace(G, autopilot(G), 1 / 60, MODES[modeOf(G)]).includes('node')) shiftsG++;
     for (const [i, g] of H.out.splice(0)) later(t + 0.1, () => G.obstacles[i].hit || knock(G.obstacles[i], G.cars.find(c => c.g === g))); for (const [i, g] of G.out.splice(0)) later(t + 0.1, () => H.obstacles[i].hit || knock(H.obstacles[i], H.cars.find(c => c.g === g)));
     if (n++ % 3 === 0) { const shifts = H.shifts, cars = H.cars.map(c => [c.g, pack(c)]), me = pack(G.player); later(t + 0.1, () => { G.shiftTo = shifts; for (const [g, s] of cars) { const c = G.cars.find(c => c.g === g); if (c.remote) unpack(c, s); } unpack(H.cars.find(c => c.g === 4), me); }); }

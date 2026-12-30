@@ -15,6 +15,6 @@
 | Music: As Fast As You Can (`chip`) | [Centurion_of_war](https://opengameart.org/content/as-fast-as-you-can) | CC0 |
 | Music: Midnight Drive (`synth`) | [congusbongus](https://opengameart.org/content/midnight-drive) | CC0 |
 | Music: Action Track (`guitar`) | [LushoGames](https://opengameart.org/content/action-track) | CC0 |
-| Fonts: Sofia Sans, Orbitron, Press Start 2P, Bangers | Google Fonts, via Fontsource | SIL OFL 1.1 |
+| Fonts: Sofia Sans, Press Start 2P, Bangers | Google Fonts, via Fontsource | SIL OFL 1.1 |
 
 Built with [three.js](https://threejs.org) (MIT) and [PeerJS](https://peerjs.com) (MIT).
